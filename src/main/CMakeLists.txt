@@ -379,6 +379,7 @@ main_sources(COMMON_SRC
     io/piniobox.c
     io/piniobox.h
     io/serial.c
+    io/micovio.c
     io/serial.h
     io/serial_4way.c
     io/serial_4way.h
@@ -475,6 +476,7 @@ main_sources(COMMON_SRC
     blackbox/blackbox_encoding.c
     blackbox/blackbox_encoding.h
     blackbox/blackbox_io.c
+    blackbox/micovio_log.c
     blackbox/blackbox_io.h
 
     cms/cms.c
@@ -577,6 +579,7 @@ main_sources(COMMON_SRC
     navigation/navigation_fw_launch.c
     navigation/navigation_geo.c
     navigation/navigation_multicopter.c
+    navigation/navigation_micovio.c
     navigation/navigation_pos_estimator.c
     navigation/navigation_pos_estimator_private.h
     navigation/navigation_pos_estimator_agl.c

@@ -22,6 +22,7 @@
 #include "platform.h"
 
 #include "blackbox/blackbox.h"
+#include "blackbox/micovio_log.h"
 #include "blackbox/blackbox_io.h"
 
 #include "build/debug.h"
@@ -896,7 +897,17 @@ bool isMspConfigActive(bool isActive)
 #ifdef USE_BLACKBOX
 static void processBlackbox(void)
 {
-    if (getBlackboxState() == BLACKBOX_STATE_DISABLED || isBlackboxDeviceFull()) {
+    if (getBlackboxState() == BLACKBOX_STATE_DISABLED) {
+        return;
+    }
+    if (isBlackboxDeviceFull()) {
+#ifdef USE_MICOVIO_LOG
+        // The two SD files still own handles after the card becomes full.
+        if (blackboxDeviceIsPaired()) {
+            blackboxFinish();
+            blackboxUpdate(micros());
+        }
+#endif
         return;
     }
 
@@ -1029,6 +1040,15 @@ void taskMainPidLoop(timeUs_t currentTimeUs)
     if (!cliMode && feature(FEATURE_BLACKBOX)) {
         processBlackbox();
     }
+#ifdef USE_MICOVIO_LOG
+    else if (cliMode && !ARMING_FLAG(ARMED) &&
+        (micovioLogBusy() || getBlackboxState() == BLACKBOX_STATE_SHUTTING_DOWN)) {
+        // Connecting the CLI ends a disarmed bench capture; keep advancing the
+        // asynchronous close so both files can be inspected before power-off.
+        blackboxFinish();
+        blackboxUpdate(micros());
+    }
+#endif
 #endif
 }
 

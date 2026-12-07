@@ -40,6 +40,9 @@
 #include "sensors/sensors.h"
 
 #include "navigation/navigation.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#endif
 
 #include "telemetry/telemetry.h"
 
@@ -225,7 +228,11 @@ void initActiveBoxIds(void)
     const bool navFlowDeadReckoning = sensors(SENSOR_OPFLOW) && sensors(SENSOR_ACC) && positionEstimationConfig()->allow_dead_reckoning;
     bool navReadyPosControl = sensors(SENSOR_ACC) && feature(FEATURE_GPS);
 
-    if (STATE(ALTITUDE_CONTROL) && navReadyAltControl && (navReadyPosControl || navFlowDeadReckoning)) {
+    bool posHoldAvailable = navReadyPosControl || navFlowDeadReckoning;
+#ifdef USE_MICOVIO
+    posHoldAvailable = posHoldAvailable || (STATE(MULTIROTOR) && sensors(SENSOR_ACC) && navMicoVioHoldEnabled());
+#endif
+    if (STATE(ALTITUDE_CONTROL) && navReadyAltControl && posHoldAvailable) {
         ADD_ACTIVE_BOX(BOXNAVPOSHOLD);
         if (STATE(AIRPLANE)) {
             ADD_ACTIVE_BOX(BOXLOITERDIRCHN);

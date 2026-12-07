@@ -53,6 +53,9 @@ typedef enum {
     TASK_GYRO,
     TASK_RX,
     TASK_SERIAL,
+#ifdef USE_MICOVIO
+    TASK_MICOVIO,
+#endif
     TASK_BATTERY,
     TASK_TEMPERATURE,
 #if defined(BEEPER) || defined(USE_DSHOT)

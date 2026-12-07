@@ -508,6 +508,14 @@ typedef struct navConfig_s {
 
 PG_DECLARE(navConfig_t, navConfig);
 
+#ifdef USE_MICOVIO
+typedef struct {
+    bool enabled;
+} navMicoVioHoldConfig_t;
+
+PG_DECLARE(navMicoVioHoldConfig_t, navMicoVioHoldConfig);
+#endif
+
 typedef struct gpsOrigin_s {
     bool    valid;
     float   scale;
@@ -809,6 +817,17 @@ bool isAdjustingHeading(void);
 
 float getEstimatedAglPosition(void);
 bool isEstimatedAglTrusted(void);
+
+#ifdef USE_MICOVIO
+typedef struct {
+    float altitude;             // cm
+    float velocity;             // cm/s, positive up
+    float surfaceReliability;   // 0..1
+    uint8_t quality;            // SURFACE_QUAL_LOW, MID or HIGH
+} navAglEstimate_t;
+
+void navigationGetAglEstimate(navAglEstimate_t *estimate);
+#endif
 
 void checkManualEmergencyLandingControl(bool forcedActivation);
 void updateBaroAltitudeRate(float newBaroAltRate);

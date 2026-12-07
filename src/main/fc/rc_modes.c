@@ -37,9 +37,11 @@
 #include "fc/settings.h"
 
 #include "rx/rx.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#endif
 
 static uint8_t specifiedConditionCountPerMode[CHECKBOX_ITEM_COUNT];
-static bool isUsingNAVModes = false;
 
 boxBitmask_t rcModeActivationMask; // one bit per mode defined in boxId_e
 
@@ -116,9 +118,17 @@ void processAirmode(void) {
     }
 }
 
-bool isUsingNavigationModes(void)
+bool isUsingGlobalNavigationModes(void)
 {
-    return isUsingNAVModes;
+    bool globalPosHold = isModeActivationConditionPresent(BOXNAVPOSHOLD);
+#ifdef USE_MICOVIO
+    if (STATE(MULTIROTOR) && navMicoVioHoldEnabled()) {
+        globalPosHold = false;
+    }
+#endif
+    return globalPosHold || isModeActivationConditionPresent(BOXNAVRTH) ||
+        isModeActivationConditionPresent(BOXNAVCOURSEHOLD) ||
+        isModeActivationConditionPresent(BOXNAVCRUISE) || isModeActivationConditionPresent(BOXNAVWP);
 }
 
 bool isFwAutoModeActive(boxId_e mode)
@@ -216,10 +226,4 @@ void updateUsedModeActivationConditionFlags(void)
             specifiedConditionCountPerMode[modeActivationConditions(index)->modeId]++;
         }
     }
-
-    isUsingNAVModes = isModeActivationConditionPresent(BOXNAVPOSHOLD) ||
-                        isModeActivationConditionPresent(BOXNAVRTH) ||
-                        isModeActivationConditionPresent(BOXNAVCOURSEHOLD) ||
-                        isModeActivationConditionPresent(BOXNAVCRUISE) ||
-                        isModeActivationConditionPresent(BOXNAVWP);
 }

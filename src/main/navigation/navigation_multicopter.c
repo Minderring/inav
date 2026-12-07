@@ -50,6 +50,10 @@
 
 #include "navigation/navigation.h"
 #include "navigation/navigation_private.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#include "navigation/navigation_micovio_hold.h"
+#endif
 #include "navigation/sqrt_controller.h"
 
 #include "sensors/battery.h"
@@ -298,6 +302,10 @@ bool adjustMulticopterHeadingFromRCInput(void)
  * XY-position controller for multicopter aircraft
  *-----------------------------------------------------------*/
 static float lastAccelTargetX = 0.0f, lastAccelTargetY = 0.0f;
+#ifdef USE_MICOVIO
+static navMicoVioHold_t localHold;
+static int16_t localStickPitch, localStickRoll;
+#endif
 
 void resetMulticopterBrakingMode(void)
 {
@@ -431,6 +439,14 @@ static void setMulticopterStopPosition(void)
 
 bool adjustMulticopterPositionFromRCInput(int16_t rcPitchAdjustment, int16_t rcRollAdjustment)
 {
+#ifdef USE_MICOVIO
+    if (navMicoVioHoldRequested()) {
+        // Sample pilot demands before the navigation controller replaces rcCommand.
+        localStickPitch = rcPitchAdjustment;
+        localStickRoll = rcRollAdjustment;
+        return rcPitchAdjustment || rcRollAdjustment;
+    }
+#endif
     if (navGetMappedFlightModes(posControl.navState) & NAV_COURSE_HOLD_MODE) {
         if (rcPitchAdjustment) {
             return adjustMulticopterCruiseSpeed(rcPitchAdjustment);
@@ -492,24 +508,8 @@ static float getVelocityExpoAttenuationFactor(float velTotal, float velMax)
     return 1.0f - posControl.posResponseExpo * (1.0f - (velScale * velScale));  // x^3 expo factor
 }
 
-static void updatePositionVelocityController_MC(const float maxSpeed)
+static void calculatePositionVelocityTarget_MC(float posErrorX, float posErrorY, float maxSpeed, float *targetVx, float *targetVy)
 {
-    if (FLIGHT_MODE(NAV_COURSE_HOLD_MODE)) {
-        // Position held at cruise speeds below 0.5 m/s, otherwise desired neu velocities set directly from cruise speed
-        if (posControl.cruise.multicopterSpeed >= 50) {
-            // Rotate multicopter x velocity from body frame to earth frame
-            posControl.desiredState.vel.x = posControl.cruise.multicopterSpeed * cos_approx(CENTIDEGREES_TO_RADIANS(posControl.cruise.course));
-            posControl.desiredState.vel.y = posControl.cruise.multicopterSpeed * sin_approx(CENTIDEGREES_TO_RADIANS(posControl.cruise.course));
-
-            return;
-        } else if (posControl.flags.isAdjustingPosition) {
-            setMulticopterStopPosition();
-        }
-    }
-
-    const float posErrorX = posControl.desiredState.pos.x - navGetCurrentActualPositionAndVelocity()->pos.x;
-    const float posErrorY = posControl.desiredState.pos.y - navGetCurrentActualPositionAndVelocity()->pos.y;
-
     // Calculate target velocity
     float neuVelX = posErrorX * posControl.pids.pos[X].param.kP;
     float neuVelY = posErrorY * posControl.pids.pos[Y].param.kP;
@@ -540,8 +540,28 @@ static void updatePositionVelocityController_MC(const float maxSpeed)
     // Apply expo & attenuation if heading in wrong direction - turn first, accelerate later (effective only in WP mode)
     const float velHeadFactor = getVelocityHeadingAttenuationFactor();
     const float velExpoFactor = getVelocityExpoAttenuationFactor(neuVelTotal, maxSpeed);
-    posControl.desiredState.vel.x = neuVelX * velHeadFactor * velExpoFactor;
-    posControl.desiredState.vel.y = neuVelY * velHeadFactor * velExpoFactor;
+    *targetVx = neuVelX * velHeadFactor * velExpoFactor;
+    *targetVy = neuVelY * velHeadFactor * velExpoFactor;
+}
+
+static void updatePositionVelocityController_MC(const float maxSpeed)
+{
+    if (FLIGHT_MODE(NAV_COURSE_HOLD_MODE)) {
+        // Position held at cruise speeds below 0.5 m/s, otherwise desired neu velocities set directly from cruise speed
+        if (posControl.cruise.multicopterSpeed >= 50) {
+            // Rotate multicopter x velocity from body frame to earth frame
+            posControl.desiredState.vel.x = posControl.cruise.multicopterSpeed * cos_approx(CENTIDEGREES_TO_RADIANS(posControl.cruise.course));
+            posControl.desiredState.vel.y = posControl.cruise.multicopterSpeed * sin_approx(CENTIDEGREES_TO_RADIANS(posControl.cruise.course));
+
+            return;
+        } else if (posControl.flags.isAdjustingPosition) {
+            setMulticopterStopPosition();
+        }
+    }
+
+    const fpVector3_t *actual = &navGetCurrentActualPositionAndVelocity()->pos;
+    calculatePositionVelocityTarget_MC(posControl.desiredState.pos.x - actual->x, posControl.desiredState.pos.y - actual->y,
+        maxSpeed, &posControl.desiredState.vel.x, &posControl.desiredState.vel.y);
 }
 
 static float computeNormalizedVelocity(const float value, const float maxValue)
@@ -563,13 +583,15 @@ static float computeVelocityScale(
     return constrainf(scale, 0, attenuationFactor);
 }
 
-static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxAccelLimit, const float maxSpeed)
-{
-    const float measurementX = navGetCurrentActualPositionAndVelocity()->vel.x;
-    const float measurementY = navGetCurrentActualPositionAndVelocity()->vel.y;
+typedef struct {
+    float vx, vy, speed, cosYaw, sinYaw;
+} mcHorizontalFeedback_t;
 
-    const float setpointX = posControl.desiredState.vel.x;
-    const float setpointY = posControl.desiredState.vel.y;
+static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxAccelLimit, const float maxSpeed,
+    float setpointX, float setpointY, const mcHorizontalFeedback_t *feedback)
+{
+    const float measurementX = feedback->vx;
+    const float measurementY = feedback->vy;
     const float setpointXY = calc_length_pythagorean_2D(setpointX, setpointY);
 
     // Calculate velocity error
@@ -620,7 +642,7 @@ static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxA
         multicopterPosXyCoefficients.dTermAttenuationEnd
     );
     const float measurementScale = computeVelocityScale(
-        posControl.actualState.velXY,
+        feedback->speed,
         maxSpeed,
         multicopterPosXyCoefficients.dTermAttenuation,
         multicopterPosXyCoefficients.dTermAttenuationStart,
@@ -665,7 +687,7 @@ static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxA
         //Scale boost factor according to speed
         const float boostFactor = constrainf(
             scaleRangef(
-                posControl.actualState.velXY,
+                feedback->speed,
                 navConfig()->mc.braking_boost_speed_threshold,
                 navConfig()->general.max_manual_speed,
                 0.0f,
@@ -688,8 +710,8 @@ static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxA
     lastAccelTargetY = newAccelY;
 
     // Rotate acceleration target into forward-right frame (aircraft)
-    const float accelForward = newAccelX * posControl.actualState.cosYaw + newAccelY * posControl.actualState.sinYaw;
-    const float accelRight = -newAccelX * posControl.actualState.sinYaw + newAccelY * posControl.actualState.cosYaw;
+    const float accelForward = newAccelX * feedback->cosYaw + newAccelY * feedback->sinYaw;
+    const float accelRight = -newAccelX * feedback->sinYaw + newAccelY * feedback->cosYaw;
 
     // Calculate banking angles
     const float desiredPitch = atan2_approx(accelForward, GRAVITY_CMSS);
@@ -698,6 +720,96 @@ static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxA
     posControl.rcAdjustment[ROLL] = constrain(RADIANS_TO_DECIDEGREES(desiredRoll), -maxBankAngle, maxBankAngle);
     posControl.rcAdjustment[PITCH] = constrain(RADIANS_TO_DECIDEGREES(desiredPitch), -maxBankAngle, maxBankAngle);
 }
+
+#ifdef USE_MICOVIO
+const navMicoVioHold_t *navMicoVioHold(void)
+{
+    return &localHold;
+}
+
+static void clearLocalHold(navMicoVioHoldStatus_e status)
+{
+    if (localHold.status != status) {
+        resetMulticopterPositionController();
+        resetMulticopterBrakingMode();
+        for (unsigned axis = 0; axis < 2; axis++) {
+            pt1FilterReset(&posControl.pids.vel[axis].error_filter_state, 0.0f);
+        }
+        localHold = (navMicoVioHold_t){ .status = status, .locks = localHold.locks };
+    }
+}
+
+void navMicoVioHoldStop(void)
+{
+    clearLocalHold(NAV_MICOVIO_HOLD_OFF);
+}
+
+static void applyMicoVioPositionController(timeUs_t now)
+{
+    static uint32_t lockEpoch, lockLosses, lastUpdateUs;
+    const navMicoVioEstimate_t *est = navMicoVioEstimate();
+    if (failsafeIsActive() || !navMicoVioTracking(now)) {
+        // No write to rcCommand: the pilot gets roll/pitch back on this control tick.
+        clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+        return;
+    }
+    const bool newReference = lockEpoch != est->epoch || lockLosses != est->trackingLosses;
+    lockEpoch = est->epoch;
+    lockLosses = est->trackingLosses;
+    if (newReference) {
+        clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+    }
+
+    const bool sticks = posControl.flags.isAdjustingPosition;
+    if (sticks && navConfig()->general.flags.user_control_mode == NAV_GPS_ATTI) {
+        clearLocalHold(NAV_MICOVIO_HOLD_ATTI);
+        return;
+    }
+
+    const bool released = !sticks && (localHold.status == NAV_MICOVIO_HOLD_ATTI || localHold.status == NAV_MICOVIO_HOLD_CRUISE);
+    const uint32_t elapsed = now - lastUpdateUs;
+    if (localHold.status < NAV_MICOVIO_HOLD_LOCKED || released || elapsed >= MAX_POSITION_UPDATE_INTERVAL_US) {
+        clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+        localHold.targetX = est->xCm;
+        localHold.targetY = est->yCm;
+        if (released && !newReference) {
+            // Same stopping-distance setting as native multicopter stick release.
+            localHold.targetX += est->vxCms * posControl.posDecelerationTime;
+            localHold.targetY += est->vyCms * posControl.posDecelerationTime;
+        }
+        localHold.status = NAV_MICOVIO_HOLD_LOCKED;
+        localHold.locks++;
+        lastUpdateUs = now;
+    } else if (elapsed >= 10000U) {
+        lastUpdateUs = now;
+        const float yaw = DEGREES_TO_RADIANS(est->yawDeg);
+        const mcHorizontalFeedback_t feedback = { est->vxCms, est->vyCms, calc_length_pythagorean_2D(est->vxCms, est->vyCms),
+            cos_approx(yaw), sin_approx(yaw) };
+        if (sticks) {
+            // CRUISE commands body-frame speed. Build the native P-controller's
+            // corresponding position target in the very same local frame as feedback.
+            const float scale = (float)navConfig()->general.max_manual_speed / (500 - rcControlsConfig()->pos_hold_deadband);
+            const float forward = localStickPitch * scale;
+            const float right = localStickRoll * scale;
+            const float kP = posControl.pids.pos[X].param.kP;
+            localHold.targetX = est->xCm + (kP > 0 ? (forward * feedback.cosYaw - right * feedback.sinYaw) / kP : 0);
+            localHold.targetY = est->yCm + (kP > 0 ? (forward * feedback.sinYaw + right * feedback.cosYaw) / kP : 0);
+            localHold.status = NAV_MICOVIO_HOLD_CRUISE;
+        }
+        const float maxSpeed = getActiveSpeed();
+        calculatePositionVelocityTarget_MC(localHold.targetX - est->xCm, localHold.targetY - est->yCm,
+            maxSpeed, &localHold.targetVx, &localHold.targetVy);
+        updatePositionAccelController_MC(elapsed, NAV_ACCELERATION_XY_MAX, maxSpeed,
+            localHold.targetVx, localHold.targetVy, &feedback);
+        const int16_t maxRoll = pidProfile()->max_angle_inclination[FD_ROLL];
+        const int16_t maxPitch = pidProfile()->max_angle_inclination[FD_PITCH];
+        localHold.rollDd = constrain(posControl.rcAdjustment[ROLL], -maxRoll, maxRoll);
+        localHold.pitchDd = constrain(posControl.rcAdjustment[PITCH], -maxPitch, maxPitch);
+    }
+    rcCommand[PITCH] = pidAngleToRcCommand(localHold.pitchDd, pidProfile()->max_angle_inclination[FD_PITCH]);
+    rcCommand[ROLL] = pidAngleToRcCommand(localHold.rollDd, pidProfile()->max_angle_inclination[FD_ROLL]);
+}
+#endif
 
 static void applyMulticopterPositionController(timeUs_t currentTimeUs)
 {
@@ -733,7 +845,11 @@ static void applyMulticopterPositionController(timeUs_t currentTimeUs)
             // Get max speed for current NAV mode
             float maxSpeed = getActiveSpeed();
             updatePositionVelocityController_MC(maxSpeed);
-            updatePositionAccelController_MC(deltaMicrosPositionUpdate, NAV_ACCELERATION_XY_MAX, maxSpeed);
+            const fpVector3_t *velocity = &navGetCurrentActualPositionAndVelocity()->vel;
+            const mcHorizontalFeedback_t feedback = {velocity->x, velocity->y, posControl.actualState.velXY,
+                posControl.actualState.cosYaw, posControl.actualState.sinYaw};
+            updatePositionAccelController_MC(deltaMicrosPositionUpdate, NAV_ACCELERATION_XY_MAX, maxSpeed,
+                posControl.desiredState.vel.x, posControl.desiredState.vel.y, &feedback);
 
             navDesiredVelocity[X] = constrain(lrintf(posControl.desiredState.vel.x), -32678, 32767);
             navDesiredVelocity[Y] = constrain(lrintf(posControl.desiredState.vel.y), -32678, 32767);
@@ -1023,6 +1139,17 @@ static void applyMulticopterHeadingController(void)
 
 void applyMulticopterNavigationController(navigationFSMStateFlags_t navStateFlags, timeUs_t currentTimeUs)
 {
+#ifdef USE_MICOVIO
+    const bool localPosHold = navMicoVioHoldRequested() &&
+        posControl.navState == NAV_STATE_POSHOLD_3D_IN_PROGRESS;
+    if (!localPosHold) {
+        if (navMicoVioHoldRequested() && posControl.navState == NAV_STATE_ALTHOLD_IN_PROGRESS) {
+            clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+        } else {
+            navMicoVioHoldStop();
+        }
+    }
+#endif
     if (navStateFlags & NAV_CTL_EMERG) {
         applyMulticopterEmergencyLandingController(currentTimeUs);
     }
@@ -1030,8 +1157,16 @@ void applyMulticopterNavigationController(navigationFSMStateFlags_t navStateFlag
         if (navStateFlags & NAV_CTL_ALT)
             applyMulticopterAltitudeController(currentTimeUs);
 
-        if (navStateFlags & NAV_CTL_POS)
-            applyMulticopterPositionController(currentTimeUs);
+        if (navStateFlags & NAV_CTL_POS) {
+#ifdef USE_MICOVIO
+            if (localPosHold) {
+                applyMicoVioPositionController(currentTimeUs);
+            } else
+#endif
+            {
+                applyMulticopterPositionController(currentTimeUs);
+            }
+        }
 
         if (navStateFlags & NAV_CTL_YAW)
             applyMulticopterHeadingController();

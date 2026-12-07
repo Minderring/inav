@@ -96,6 +96,19 @@ typedef enum {
     SURFACE_QUAL_HIGH   // All good
 } navAGLEstimateQuality_e;
 
+#ifdef USE_MICOVIO
+typedef struct {
+    float globalOffset;             // Local height datum for the current relative-Z reference (cm).
+    float previousGlobalAlt;
+    float globalValidAge;           // Seconds with uninterrupted valid global Z, saturated.
+    float lossAge;                  // Seconds since the start of continuous range loss, saturated.
+    float rangeAccelCorrection;     // Low-frequency velocity innovation while trusted (cm/s^2).
+    float recoveryRemaining;        // Seconds remaining in the range gain ramp.
+    bool hasGlobalReference;
+    bool hadTrustedRange;
+} navMicoVioAglBridge_t;
+#endif
+
 typedef struct {
     timeUs_t    lastUpdateTime; // Last update time (us)
     pt1Filter_t avgFilter;
@@ -126,6 +139,9 @@ typedef struct {
     float                   aglOffset;  // Offset between surface and pos.Z
     float                   aglAlt;
     float                   aglVel;
+#ifdef USE_MICOVIO
+    navMicoVioAglBridge_t   aglBridge;
+#endif
 
     // FLOW
     float                   flowCoordinates[2];

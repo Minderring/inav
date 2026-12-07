@@ -28,6 +28,11 @@
 bool cliMode = false;
 
 #include "blackbox/blackbox.h"
+#ifdef USE_MICOVIO
+#include "blackbox/micovio_log.h"
+#include "io/micovio.h"
+#include "navigation/navigation_micovio.h"
+#endif
 
 #include "build/assert.h"
 #include "build/build_config.h"
@@ -3515,6 +3520,48 @@ static void printMap(uint8_t dumpMask, const rxConfig_t *rxConfig, const rxConfi
     cliDumpPrintLinef(dumpMask, equalsDefault, formatMap, buf);
 }
 
+#ifdef USE_MICOVIO
+static void cliMicoVio(char *cmdline)
+{
+    UNUSED(cmdline);
+    const micoVioStats_t *rx = micoVioGetStats();
+    const micoVioObservation_t *obs = micoVioGetObservation();
+    const uint32_t now = micros();
+    cliPrintLinef("MicoVIO UART4 921600 RX: %s", rx->portOpen ? "open" : "unavailable");
+    cliPrintLinef("bytes=%u ring_lost_bytes=%u valid=%u distance=%u odometry=%u parse_errors=%u seq_gaps=%u",
+        (unsigned)rx->rxBytes, (unsigned)rx->rxOverruns, (unsigned)rx->validFrames, (unsigned)rx->distanceFrames,
+        (unsigned)rx->odometryFrames, (unsigned)rx->frameErrors, (unsigned)rx->sequenceGaps);
+    if (obs->distanceReceived) {
+        cliPrintLinef("range_cm=%u orientation=%u quality=%u age_ms=%u", obs->distanceCm,
+            obs->distanceOrientation, obs->distanceQuality, (unsigned)((now - obs->distanceRxTimeUs) / 1000));
+    }
+    if (detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO) {
+        navAglEstimate_t agl;
+        navigationGetAglEstimate(&agl);
+        cliPrintLinef("native_range_cm=%d agl_cm=%d agl_vel_cms=%d agl_quality=%u surface_rel_permille=%d",
+            (int)rangefinderGetLatestAltitude(), (int)lrintf(agl.altitude), (int)lrintf(agl.velocity),
+            (unsigned)agl.quality, (int)lrintf(agl.surfaceReliability * 1000.0f));
+    }
+    const navMicoVioEstimate_t *local = navMicoVioEstimate();
+    cliPrintLinef("local_status=%u epoch=%u accepted=%u x_cm=%d y_cm=%d vx_cms=%d vy_cms=%d yaw_dd=%d",
+        (unsigned)local->status, (unsigned)local->epoch, (unsigned)local->acceptedCount,
+        (int)lrintf(local->xCm), (int)lrintf(local->yCm), (int)lrintf(local->vxCms),
+        (int)lrintf(local->vyCms), (int)lrintf(local->yawDeg * 10));
+    if (rx->odometryFrames) {
+        cliPrintLinef("frame=%u child=%u quality=%d reset=%u age_ms=%u", obs->frameId,
+            obs->childFrameId, obs->quality, obs->resetCounter, (unsigned)((now - obs->odometryRxTimeUs) / 1000));
+    }
+#ifdef USE_MICOVIO_LOG
+    const micovioLogStats_t *log = micovioLogGetStats();
+    cliPrintLinef("log=%u state=%s offered=%u written=%u queue_drops=%u abandoned=%u",
+        (unsigned)log->logNumber, log->capturing ? "recording" : micovioLogBusy() ? "closing" : "idle",
+        (unsigned)log->received, (unsigned)log->written, (unsigned)log->overflow, (unsigned)log->abandoned);
+    cliPrintLinef("queue_peak_frames=%u io_errors=%u txt_dropped_bytes=%u", log->peakPackets,
+        (unsigned)log->ioErrors, (unsigned)log->txtDroppedBytes);
+#endif
+}
+#endif
+
 static void cliMap(char *cmdline)
 {
     uint32_t len;
@@ -4925,6 +4972,9 @@ const clicmd_t cmdTable[] = {
     CLI_COMMAND_DEF("ledpinpwm", "start/stop PWM on LED pin, 0..100 duty ratio", "[<value>]\r\n", cliLedPinPWM),
 #endif
     CLI_COMMAND_DEF("map", "configure rc channel order", "[<map>]", cliMap),
+#ifdef USE_MICOVIO
+    CLI_COMMAND_DEF("micovio", "show sensor and SD recording counters", NULL, cliMicoVio),
+#endif
     CLI_COMMAND_DEF("memory", "view memory usage", NULL, cliMemory),
     CLI_COMMAND_DEF("mmix", "custom motor mixer", NULL, cliMotorMix),
     CLI_COMMAND_DEF("motor",  "get/set motor", "<index> [<value>]", cliMotor),

@@ -53,6 +53,9 @@
 #include "sensors/battery.h"
 
 #include "io/rangefinder.h"
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#endif
 
 #include "scheduler/scheduler.h"
 
@@ -123,6 +126,15 @@ static bool rangefinderDetect(rangefinderDev_t * dev, uint8_t rangefinderHardwar
             }
 #endif
             break;
+
+#ifdef USE_MICOVIO
+        case RANGEFINDER_MICOVIO:
+            if (micoVioRangefinderDetect(dev)) {
+                rangefinderHardware = RANGEFINDER_MICOVIO;
+                rescheduleTask(TASK_RANGEFINDER, TASK_PERIOD_MS(dev->delayMs));
+            }
+            break;
+#endif
 
         case RANGEFINDER_BENEWAKE:
 #if defined(USE_RANGEFINDER_BENEWAKE)

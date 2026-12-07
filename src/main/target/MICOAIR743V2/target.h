@@ -116,6 +116,7 @@
 
 #define USE_MAG
 #ifdef MICOAIR743V2_EXTMAG
+#define USE_MICOVIO
 // External compass
 #define USE_MAG_ALL
 #define MAG_I2C_BUS             BUS_I2C1

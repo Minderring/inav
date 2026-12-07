@@ -29,6 +29,10 @@
 
 #if defined(USE_TELEMETRY) && defined(USE_TELEMETRY_MAVLINK)
 
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#endif
+
 #include "build/build_config.h"
 #include "build/debug.h"
 
@@ -978,6 +982,51 @@ void mavlinkSendBatteryTemperatureStatusText(void)
 
 }
 
+#ifdef USE_MICOVIO
+// Diagnostic values for the inspector on the separate GCS link. Keep GPS,
+// rangefinder and attitude telemetry sourced from INAV's own estimators.
+static void mavlinkSendMicoVioValue(timeUs_t now)
+{
+    static const char names[][10] = {
+        "VIO_D_CM", "VIO_X_CM", "VIO_Y_CM", "VIO_YAW", "VIO_QUAL", "VIO_R_HZ", "VIO_O_HZ"
+    };
+    static unsigned index;
+    static timeUs_t lastSend, lastRate;
+    static uint32_t previousRange, previousOdom;
+    static float rangeHz, odomHz;
+    const micoVioStats_t *stats = micoVioGetStats();
+    if (!stats->portOpen || (!stats->odometryFrames && !stats->distanceFrames)) {
+        return;
+    }
+    const uint32_t elapsed = now - lastRate;
+    if (elapsed >= 1000000U) {
+        rangeHz = (stats->distanceFrames - previousRange) * (1000000.0f / elapsed);
+        odomHz = (stats->odometryFrames - previousOdom) * (1000000.0f / elapsed);
+        previousRange = stats->distanceFrames;
+        previousOdom = stats->odometryFrames;
+        lastRate = now;
+    }
+    if (now - lastSend < 125000U || serialTxBytesFree(mavlinkPort) <
+        MAVLINK_MSG_ID_NAMED_VALUE_FLOAT_LEN + MAVLINK_NUM_NON_PAYLOAD_BYTES + MAVLINK_SIGNATURE_BLOCK_LEN) {
+        return;
+    }
+    const micoVioObservation_t *obs = micoVioGetObservation();
+    const bool freshRange = obs->distanceReceived && (uint32_t)now - obs->distanceRxTimeUs < MICOVIO_RANGE_TIMEOUT_US;
+    const bool freshOdom = stats->odometryFrames && (uint32_t)now - obs->odometryRxTimeUs < 500000U;
+    const float values[] = {
+        freshRange ? obs->distanceCm : NAN,
+        freshOdom && obs->positionValid ? obs->northCm : NAN,
+        freshOdom && obs->positionValid ? obs->eastCm : NAN,
+        freshOdom && obs->yawValid ? obs->yawDegrees : NAN,
+        freshOdom ? obs->quality : NAN, rangeHz, odomHz
+    };
+    mavlink_msg_named_value_float_pack(mavSystemId, mavComponentId, &mavSendMsg, millis(), names[index], values[index]);
+    mavlinkSendMessage();
+    index = (index + 1) % ARRAYLEN(names);
+    lastSend = now;
+}
+#endif
+
 void processMAVLinkTelemetry(timeUs_t currentTimeUs)
 {
     // is executed @ TELEMETRY_MAVLINK_MAXRATE rate
@@ -1014,6 +1063,9 @@ void processMAVLinkTelemetry(timeUs_t currentTimeUs)
     if (mavlinkScheduledTrigger(&mavSystemTime)) {
         mavlinkSendSystemTime();
     }
+#ifdef USE_MICOVIO
+    mavlinkSendMicoVioValue(currentTimeUs);
+#endif
 }
 
 static bool handleIncoming_MISSION_CLEAR_ALL(void)

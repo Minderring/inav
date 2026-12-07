@@ -139,7 +139,7 @@ void rcModeUpdate(boxBitmask_t *newState);
 bool isModeActivationConditionPresent(boxId_e modeId);
 
 void processAirmode(void);
-bool isUsingNavigationModes(void);
+bool isUsingGlobalNavigationModes(void);
 bool isRangeActive(uint8_t auxChannelIndex, const channelRange_t *range);
 
 void updateActivatedModes(void);

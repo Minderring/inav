@@ -55,6 +55,10 @@
 #include "io/gps.h"
 
 #include "navigation/navigation.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#include "navigation/navigation_micovio_hold.h"
+#endif
 #include "navigation/navigation_private.h"
 #include "navigation/rth_trackback.h"
 
@@ -117,6 +121,15 @@ STATIC_ASSERT(NAV_MAX_WAYPOINTS < 254, NAV_MAX_WAYPOINTS_exceeded_allowable_rang
 
 #if defined(NAV_NON_VOLATILE_WAYPOINT_STORAGE)
 PG_REGISTER_ARRAY(navWaypoint_t, NAV_MAX_WAYPOINTS, nonVolatileWaypointList, PG_WAYPOINT_MISSION_STORAGE, 2);
+#endif
+
+#ifdef USE_MICOVIO
+PG_REGISTER(navMicoVioHoldConfig_t, navMicoVioHoldConfig, PG_MICOVIO_HOLD_CONFIG, 0);
+
+bool navMicoVioHoldEnabled(void)
+{
+    return navMicoVioHoldConfig()->enabled;
+}
 #endif
 
 PG_REGISTER_WITH_RESET_TEMPLATE(navConfig_t, navConfig, PG_NAV_CONFIG, 7);
@@ -1335,6 +1348,16 @@ static navigationFSMEvent_t navOnEnteringState_NAV_STATE_POSHOLD_3D_INITIALIZE(n
         setupAltitudeController();
         setDesiredPosition(&navGetCurrentActualPositionAndVelocity()->pos, posControl.actualState.yaw, NAV_POS_UPDATE_Z);  // This will reset surface offset
     }
+
+#ifdef USE_MICOVIO
+    if (navMicoVioHoldRequested()) {
+        // The local controller acquires its target on the first fresh estimate.
+        // Heading hold itself remains in the native AHRS frame.
+        resetPositionController();
+        setDesiredPosition(NULL, posControl.actualState.yaw, NAV_POS_UPDATE_HEADING);
+        return NAV_FSM_EVENT_SUCCESS;
+    }
+#endif
 
     // Prepare position controller if idle or current Mode NOT active in position hold state
     if (previousState != NAV_STATE_RTH_LOITER_PRIOR_TO_LANDING && previousState != NAV_STATE_RTH_LOITER_ABOVE_HOME &&
@@ -4378,6 +4401,9 @@ void applyWaypointNavigationAndAltitudeHold(void)
 
     // No navigation when disarmed
     if (!ARMING_FLAG(ARMED)) {
+#ifdef USE_MICOVIO
+        navMicoVioHoldStop();
+#endif
         // If we are disarmed, abort forced RTH or Emergency Landing
         posControl.flags.forcedRTHActivated = false;
         posControl.flags.forcedEmergLandingActivated = false;
@@ -4503,8 +4529,25 @@ void checkManualEmergencyLandingControl(bool forcedActivation)
     }
 }
 
+#ifdef USE_MICOVIO
+// Selected only by the manual POSHOLD box, after the normal navigation priorities.
+// The estimator and controller never publish local coordinates as GPS or home.
+static bool micoVioHoldRequested;
+
+bool navMicoVioHoldRequested(void)
+{
+    return micoVioHoldRequested;
+}
+#endif
+
 static navigationFSMEvent_t selectNavEventFromBoxModeInput(void)
 {
+#ifdef USE_MICOVIO
+#ifdef USE_GEOZONE
+    const bool previousMicoVioRequest = micoVioHoldRequested;
+#endif
+    micoVioHoldRequested = false;
+#endif
     static bool canActivateLaunchMode = false;
 
     //We can switch modes only when ARMED
@@ -4598,6 +4641,15 @@ static navigationFSMEvent_t selectNavEventFromBoxModeInput(void)
 
 
         if (posControl.flags.forcedPosholdActive) {
+#ifdef USE_MICOVIO
+            if (previousMicoVioRequest && posControl.navState == NAV_STATE_POSHOLD_3D_IN_PROGRESS) {
+                // Geozone can request the same FSM state without re-running its entry action.
+                // Hand off with a newly acquired native-frame target.
+                fpVector3_t nativeTarget;
+                calculateInitialHoldPosition(&nativeTarget);
+                setDesiredPosition(&nativeTarget, posControl.actualState.yaw, NAV_POS_UPDATE_XY | NAV_POS_UPDATE_HEADING);
+            }
+#endif
             return NAV_FSM_EVENT_SWITCH_TO_POSHOLD_3D;
         }
 #endif
@@ -4656,6 +4708,14 @@ static navigationFSMEvent_t selectNavEventFromBoxModeInput(void)
         }
 
         if (IS_RC_MODE_ACTIVE(BOXNAVPOSHOLD)) {
+#ifdef USE_MICOVIO
+            if (STATE(MULTIROTOR) && navMicoVioHoldEnabled()) {
+                if (!failsafeIsActive() && (canActivateAltHold || FLIGHT_MODE(NAV_ALTHOLD_MODE))) {
+                    micoVioHoldRequested = true;
+                    return navMicoVioTracking(micros()) ? NAV_FSM_EVENT_SWITCH_TO_POSHOLD_3D : NAV_FSM_EVENT_SWITCH_TO_ALTHOLD;
+                }
+            } else
+#endif
             if (FLIGHT_MODE(NAV_POSHOLD_MODE) || (canActivatePosHold && canActivateAltHold))
                 return NAV_FSM_EVENT_SWITCH_TO_POSHOLD_3D;
         }
@@ -4771,7 +4831,7 @@ navArmingBlocker_e navigationIsBlockingArming(bool *usedBypass)
     }
 
     // Apply extra arming safety only if pilot has any of GPS modes configured
-    if ((isUsingNavigationModes() || failsafeMayRequireNavigationMode()) && !navigationPositionEstimateIsHealthy()) {
+    if ((isUsingGlobalNavigationModes() || failsafeMayRequireNavigationMode()) && !navigationPositionEstimateIsHealthy()) {
         if (navConfig()->general.flags.extra_arming_safety == NAV_EXTRA_ARMING_SAFETY_ALLOW_BYPASS &&
             (STATE(NAV_EXTRA_ARMING_SAFETY_BYPASSED) || checkStickPosition(YAW_HI))) {
             if (usedBypass) {

@@ -7,6 +7,10 @@ set(MAIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/main")
 set_property(SOURCE alignsensor_unittest.cc PROPERTY depends
     "common/maths.c" "sensors/boardalignment.c")
 
+set_property(SOURCE asyncfatfs_pooled_unittest.cc PROPERTY definitions USE_MICOVIO)
+set_property(SOURCE asyncfatfs_pooled_unittest.cc PROPERTY depends
+    "common/string_light.c" "io/asyncfatfs/asyncfatfs.c" "io/asyncfatfs/fat_standard.c")
+
 set_property(SOURCE bitarray_unittest.cc PROPERTY depends "common/bitarray.c")
 
 set_property(SOURCE flight_imu_unittest.cc PROPERTY depends     "build/debug.c"

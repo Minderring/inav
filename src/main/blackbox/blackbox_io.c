@@ -30,6 +30,7 @@
 
 #include "blackbox.h"
 #include "blackbox_io.h"
+#include "micovio_log.h"
 
 #include "common/axis.h"
 #include "common/encoding.h"
@@ -73,6 +74,11 @@ static struct {
     afatfsFilePtr_t logDirectory;
     afatfsFinder_t logDirectoryFinder;
     uint32_t largestLogFileNumber;
+#ifdef USE_MICOVIO_LOG
+    bool paired;
+    bool fileOpening;
+    bool numberExhausted;
+#endif
 
     enum {
         BLACKBOX_SDCARD_INITIAL,
@@ -112,6 +118,11 @@ void blackboxWrite(uint8_t value)
 #endif
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (micovioLogWriteTxt(&value, 1)) {
+            break;
+        }
+#endif
         afatfs_fputc(blackboxSDCard.logFile, value);
         break;
 #endif
@@ -145,6 +156,11 @@ int blackboxPrint(const char *s)
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
         length = strlen(s);
+#ifdef USE_MICOVIO_LOG
+        if (micovioLogWriteTxt((const uint8_t *)s, length)) {
+            break;
+        }
+#endif
         afatfs_fwrite(blackboxSDCard.logFile, (const uint8_t*) s, length); // Ignore failures due to buffers filling up
         break;
 #endif
@@ -216,6 +232,11 @@ bool blackboxDeviceFlushForce(void)
         /* SD card will flush itself without us calling it, but we need to call flush manually in order to check
          * if it's done yet or not!
          */
+#ifdef USE_MICOVIO_LOG
+        if (!micovioLogTxtEmpty()) {
+            return false;
+        }
+#endif
         return afatfs_flush();
 #endif
 
@@ -295,6 +316,10 @@ bool blackboxDeviceOpen(void)
             return false;
         }
 
+#ifdef USE_MICOVIO_LOG
+        micovioLogStart();
+        blackboxSDCard.paired = micovioLogInSession();
+#endif
         blackboxMaxHeaderBytesPerIteration = BLACKBOX_TARGET_HEADER_BUDGET_PER_ITERATION;
 
         return true;
@@ -382,10 +407,18 @@ static void blackboxLogDirCreated(afatfsFilePtr_t directory)
 
 static void blackboxLogFileCreated(afatfsFilePtr_t file)
 {
+#ifdef USE_MICOVIO_LOG
+    blackboxSDCard.fileOpening = false;
+#endif
     if (file) {
         blackboxSDCard.logFile = file;
 
         blackboxSDCard.largestLogFileNumber++;
+#ifdef USE_MICOVIO_LOG
+        if (blackboxSDCard.paired) {
+            micovioLogSetFile(file, blackboxSDCard.largestLogFileNumber);
+        }
+#endif
 
         blackboxSDCard.state = BLACKBOX_SDCARD_READY_TO_LOG;
     } else {
@@ -417,7 +450,19 @@ static void blackboxCreateLogFile(void)
 
     blackboxSDCard.state = BLACKBOX_SDCARD_WAITING;
 
-    afatfs_fopen(filename, "as", blackboxLogFileCreated);
+    const char *mode = "as";
+#ifdef USE_MICOVIO_LOG
+    if (blackboxSDCard.paired) {
+        if (blackboxSDCard.largestLogFileNumber >= 99999) {
+            // Wrapping 8.3 names would append a new flight to an old pair.
+            blackboxSDCard.numberExhausted = true;
+            return;
+        }
+        mode = "ap";
+    }
+    blackboxSDCard.fileOpening = true;
+#endif
+    afatfs_fopen(filename, mode, blackboxLogFileCreated);
 }
 
 /**
@@ -449,7 +494,11 @@ static bool blackboxSDCardBeginLog(void)
                 // If this is a log file, parse the log number from the filename
                 if (
                     directoryEntry->filename[0] == 'L' && directoryEntry->filename[1] == 'O' && directoryEntry->filename[2] == 'G'
-                    && directoryEntry->filename[8] == 'T' && directoryEntry->filename[9] == 'X' && directoryEntry->filename[10] == 'T'
+                    && (memcmp(&directoryEntry->filename[8], "TXT", 3) == 0
+#ifdef USE_MICOVIO_LOG
+                        || memcmp(&directoryEntry->filename[8], "TLM", 3) == 0
+#endif
+                    )
                 ) {
                     char logSequenceNumberString[6];
 
@@ -528,6 +577,34 @@ bool blackboxDeviceEndLog(bool retainLog)
     switch (blackboxConfig()->device) {
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (blackboxSDCard.paired) {
+            // A very short session may stop before its TXT name is allocated.
+            // Finish the asynchronous creation so queued sensor frames keep their peer.
+            if (micovioLogInSession()) {
+                if (!blackboxSDCard.logFile && !isBlackboxDeviceFull() && afatfs_getFilesystemState() == AFATFS_FILESYSTEM_STATE_READY) {
+                    blackboxSDCardBeginLog();
+                }
+                return false;
+            }
+            if (blackboxSDCard.logFile) {
+                if (afatfs_fclose(blackboxSDCard.logFile, micovioLogTxtClosed)) {
+                    blackboxSDCard.logFile = NULL;
+                }
+                return false;
+            }
+            if (blackboxSDCard.fileOpening || micovioLogBusy()) {
+                return false;
+            }
+            blackboxSDCard.paired = false;
+            // A cancelled early directory open/enumeration must resume on the
+            // next arm, rather than creating a file in the filesystem root.
+            if (blackboxSDCard.state == BLACKBOX_SDCARD_READY_TO_LOG) {
+                blackboxSDCard.state = BLACKBOX_SDCARD_READY_TO_CREATE_LOG;
+            }
+            return true;
+        }
+#endif
         // Keep retrying until the close operation queues
         if (
             (retainLog && afatfs_fclose(blackboxSDCard.logFile, NULL))
@@ -545,6 +622,13 @@ bool blackboxDeviceEndLog(bool retainLog)
     }
 }
 
+#ifdef USE_MICOVIO_LOG
+bool blackboxDeviceIsPaired(void)
+{
+    return blackboxSDCard.paired;
+}
+#endif
+
 bool isBlackboxDeviceFull(void)
 {
     switch (blackboxConfig()->device) {
@@ -558,6 +642,11 @@ bool isBlackboxDeviceFull(void)
 
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (blackboxSDCard.numberExhausted) {
+            return true;
+        }
+#endif
         return afatfs_isFull();
 #endif
 
@@ -624,6 +713,12 @@ void blackboxReplenishHeaderBudget(void)
 #endif
 #ifdef USE_SDCARD
     case BLACKBOX_DEVICE_SDCARD:
+#ifdef USE_MICOVIO_LOG
+        if (micovioLogInSession()) {
+            freeSpace = micovioLogTxtFree();
+            break;
+        }
+#endif
         freeSpace = afatfs_getFreeBufferSpace();
         break;
 #endif

@@ -5,7 +5,7 @@ tables:
     values: ["NONE", "AUTO", "MPU6000", "MPU6500", "MPU9250", "BMI160", "ICM20689", "BMI088", "ICM42605", "BMI270","LSM6DXX", "ICM45686", "FAKE"]
     enum: accelerationSensor_e
   - name: rangefinder_hardware
-    values: ["NONE", "SRF10", "VL53L0X", "MSP", "BENEWAKE", "VL53L1X", "US42", "TOF10120_I2C", "FAKE", "TERARANGER_EVO", "USD1_V0", "NRA"]
+    values: ["NONE", "SRF10", "VL53L0X", "MSP", "BENEWAKE", "VL53L1X", "US42", "TOF10120_I2C", "FAKE", "TERARANGER_EVO", "USD1_V0", "NRA", "MICOVIO"]
     enum: rangefinderType_e
   - name: mag_hardware
     values: ["NONE", "AUTO", "HMC5883", "AK8975", "MAG3110", "AK8963", "IST8310", "QMC5883", "QMC5883P", "MPU9250", "IST8308", "LIS3MDL", "MSP", "RM3100", "VCM5883", "MLX90393", "FAKE"]
@@ -2539,6 +2539,17 @@ groups:
         default_value: "GPS"
         field: default_alt_sensor
         table: default_altitude_source
+
+  - name: PG_MICOVIO_HOLD_CONFIG
+    type: navMicoVioHoldConfig_t
+    headers: ["navigation/navigation.h"]
+    condition: USE_MICOVIO
+    members:
+      - name: nav_mc_micovio_poshold
+        description: "Use MicoVIO local horizontal position and heading for pilot-selected multicopter NAV POSHOLD."
+        default_value: OFF
+        field: enabled
+        type: bool
 
   - name: PG_NAV_CONFIG
     type: navConfig_t

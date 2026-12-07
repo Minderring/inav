@@ -64,6 +64,9 @@
 #include "io/ledstrip.h"
 #include "io/osd.h"
 #include "io/serial.h"
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#endif
 #include "io/rcdevice_cam.h"
 #include "io/osd_joystick.h"
 #include "io/smartport_master.h"
@@ -99,6 +102,13 @@
 
 #if defined(SITL_BUILD)
 #include "target/SITL/serial_proxy.h"
+#endif
+
+#ifdef USE_MICOVIO
+static void taskMicoVio(timeUs_t currentTimeUs)
+{
+    micoVioUpdate((uint32_t)currentTimeUs);
+}
 #endif
 
 void taskHandleSerial(timeUs_t currentTimeUs)
@@ -358,6 +368,9 @@ void fcTasksInit(void)
     setTaskEnabled(TASK_AUX, true);
 
     setTaskEnabled(TASK_SERIAL, true);
+#ifdef USE_MICOVIO
+    setTaskEnabled(TASK_MICOVIO, micoVioInit());
+#endif
 #if defined(BEEPER) || defined(USE_DSHOT)
     setTaskEnabled(TASK_BEEPER, true);
 #endif
@@ -485,6 +498,14 @@ cfTask_t cfTasks[TASK_COUNT] = {
         .desiredPeriod = TASK_PERIOD_US(TASK_GYRO_LOOPTIME),
         .staticPriority = TASK_PRIORITY_REALTIME,
     },
+#ifdef USE_MICOVIO
+    [TASK_MICOVIO] = {
+        .taskName = "MICOVIO",
+        .taskFunc = taskMicoVio,
+        .desiredPeriod = TASK_PERIOD_HZ(1000),
+        .staticPriority = TASK_PRIORITY_MEDIUM,
+    },
+#endif
     [TASK_SERIAL] = {
         .taskName = "SERIAL",
         .taskFunc = taskHandleSerial,

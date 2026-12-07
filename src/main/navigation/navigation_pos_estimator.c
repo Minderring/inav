@@ -45,6 +45,9 @@
 #include "navigation/navigation.h"
 #include "navigation/navigation_private.h"
 #include "navigation/navigation_pos_estimator_private.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#endif
 
 #include "sensors/acceleration.h"
 #include "sensors/barometer.h"
@@ -52,6 +55,9 @@
 #include "sensors/gyro.h"
 #include "sensors/opflow.h"
 #include "sensors/pitotmeter.h"
+#ifdef USE_MICOVIO
+#include "sensors/rangefinder.h"
+#endif
 #include "sensors/sensors.h"
 
 navigationPosEstimator_t posEstimator;
@@ -511,7 +517,11 @@ static uint32_t calculateCurrentValidityFlags(timeUs_t currentTimeUs)
         newFlags |= EST_BARO_VALID;
     }
 
-    if (sensors(SENSOR_RANGEFINDER) && ((currentTimeUs - posEstimator.surface.lastUpdateTime) <= MS2US(INAV_SURFACE_TIMEOUT_MS))) {
+    if (sensors(SENSOR_RANGEFINDER) && ((currentTimeUs - posEstimator.surface.lastUpdateTime) <= MS2US(INAV_SURFACE_TIMEOUT_MS))
+#ifdef USE_MICOVIO
+        && (rangefinderConfig()->rangefinder_hardware != RANGEFINDER_MICOVIO || posEstimator.surface.reliability > 0.0f)
+#endif
+    ) {
         newFlags |= EST_SURFACE_VALID;
     }
 
@@ -943,12 +953,26 @@ bool isEstimatedAglTrusted(void) {
     return (posEstimator.est.aglQual == SURFACE_QUAL_HIGH) ? true : false;
 }
 
+#ifdef USE_MICOVIO
+void navigationGetAglEstimate(navAglEstimate_t *estimate)
+{
+    estimate->altitude = posEstimator.est.aglAlt;
+    estimate->velocity = posEstimator.est.aglVel;
+    estimate->quality = posEstimator.est.aglQual;
+    estimate->surfaceReliability = posEstimator.surface.reliability;
+}
+#endif
+
 /**
  * Initialize position estimator
  *  Should be called once before any update occurs
  */
 void initializePositionEstimator(void)
 {
+#ifdef USE_MICOVIO
+    navMicoVioReset();
+    micoVioSetOdometryObserver(navMicoVioObserve);
+#endif
     posEstimator.est.eph = positionEstimationConfig()->max_eph_epv + 0.001f;
     posEstimator.est.epv = positionEstimationConfig()->max_eph_epv + 0.001f;
 
@@ -959,6 +983,15 @@ void initializePositionEstimator(void)
 
     posEstimator.est.aglAlt = 0;
     posEstimator.est.aglVel = 0;
+#ifdef USE_MICOVIO
+    posEstimator.est.aglBridge = (navMicoVioAglBridge_t){0};
+    if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
+        posEstimator.est.aglQual = SURFACE_QUAL_LOW;
+        posEstimator.est.aglOffset = 0;
+        posEstimator.surface.alt = RANGEFINDER_OUT_OF_RANGE;
+        posEstimator.surface.reliability = 0;
+    }
+#endif
 
     posEstimator.est.flowCoordinates[X] = 0;
     posEstimator.est.flowCoordinates[Y] = 0;
@@ -994,6 +1027,13 @@ void updatePositionEstimator(void)
 
     /* Read updates from IMU, preprocess */
     updateIMUTopic(currentTimeUs);
+#ifdef USE_MICOVIO
+    if (isImuReady() && gravityCalibrationComplete()) {
+        navMicoVioImu(currentTimeUs, posEstimator.imu.accelNEU.x, posEstimator.imu.accelNEU.y, attitude.values.yaw * 0.1f);
+    } else {
+        navMicoVioImuUnavailable();
+    }
+#endif
 
     /* Update estimate */
     updateEstimatedTopic(currentTimeUs);

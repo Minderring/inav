@@ -27,6 +27,7 @@
 #include "blackbox.h"
 #include "blackbox_encoding.h"
 #include "blackbox_io.h"
+#include "micovio_log.h"
 
 #include "build/debug.h"
 #include "build/version.h"
@@ -65,6 +66,11 @@
 
 #include "io/beeper.h"
 #include "io/gps.h"
+#ifdef USE_MICOVIO
+#include "io/micovio.h"
+#include "navigation/navigation_micovio.h"
+#include "navigation/navigation_micovio_hold.h"
+#endif
 
 #include "navigation/navigation.h"
 
@@ -195,6 +201,36 @@ typedef struct blackboxDeltaFieldDefinition_s {
     uint8_t Pencode;
     uint8_t condition; // Decide whether this field should appear in the log
 } blackboxDeltaFieldDefinition_t;
+
+#ifdef USE_MICOVIO
+// One group of up to eight deltas, in the same order as the fields in the header.
+enum {
+    VIO_RANGE_RAW_CM,
+    VIO_RANGE_TILT_CM,
+    VIO_AGL_CM,
+    VIO_AGL_VEL_CMS,
+    VIO_AGL_QUAL,
+    VIO_SURFACE_REL,
+    VIO_RANGE_AGE_MS,
+    VIO_SIGNAL_QUAL,
+    VIO_RANGE_FIELD_COUNT
+};
+STATIC_ASSERT(VIO_RANGE_FIELD_COUNT == 8, micovio_range_group_size);
+enum {
+    VIO_OBS_X_CM, VIO_OBS_Y_CM, VIO_OBS_YAW_DD,
+    VIO_EST_X_CM, VIO_EST_Y_CM, VIO_EST_VX_CMS, VIO_EST_VY_CMS, VIO_EST_YAW_DD,
+    VIO_INNOV_X_CM, VIO_INNOV_Y_CM, VIO_INNOV_YAW_DD, VIO_XY_STATUS,
+    VIO_ODOM_QUALITY, VIO_FUSE_AGE_MS, VIO_XY_EPOCH, VIO_OBS_MASK,
+    VIO_ODOM_FIELD_COUNT
+};
+STATIC_ASSERT(VIO_ODOM_FIELD_COUNT == 16, micovio_odometry_two_tag8_groups);
+enum {
+    VIO_HOLD_X_CM, VIO_HOLD_Y_CM, VIO_HOLD_VX_CMS, VIO_HOLD_VY_CMS,
+    VIO_HOLD_ROLL_DD, VIO_HOLD_PITCH_DD, VIO_HOLD_STATE, VIO_HOLD_LOCKS,
+    VIO_HOLD_FIELD_COUNT
+};
+STATIC_ASSERT(VIO_HOLD_FIELD_COUNT == 8, micovio_hold_tag8_group);
+#endif
 
 /**
  * Description of the blackbox fields we are writing in our main intra (I) and inter (P) frames. This description is
@@ -395,6 +431,42 @@ static const blackboxDeltaFieldDefinition_t blackboxMainFields[] = {
     {"navAcc",     0, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(AVERAGE_2),     .Pencode = ENCODING(SIGNED_VB), FLIGHT_LOG_FIELD_CONDITION_NAV_ACC},
     {"navAcc",     1, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(AVERAGE_2),     .Pencode = ENCODING(SIGNED_VB), FLIGHT_LOG_FIELD_CONDITION_NAV_ACC},
     {"navAcc",     2, SIGNED,   .Ipredict = PREDICT(0),       .Iencode = ENCODING(SIGNED_VB),   .Ppredict = PREDICT(AVERAGE_2),     .Pencode = ENCODING(SIGNED_VB), FLIGHT_LOG_FIELD_CONDITION_NAV_ACC},
+#ifdef USE_MICOVIO
+#define VIO_FIELD(name) {name, -1, SIGNED, PREDICT(0), ENCODING(SIGNED_VB), PREDICT(PREVIOUS), ENCODING(TAG8_8SVB), CONDITION(ALWAYS)}
+    VIO_FIELD("vioRangeRawCm"),
+    VIO_FIELD("vioRangeTiltCm"),
+    VIO_FIELD("vioAglCm"),
+    VIO_FIELD("vioAglVelCms"),
+    VIO_FIELD("vioAglQual"),
+    VIO_FIELD("vioSurfaceRel"),
+    VIO_FIELD("vioRangeAgeMs"),
+    VIO_FIELD("vioSignalQual"),
+    VIO_FIELD("vioObsXCm"),
+    VIO_FIELD("vioObsYCm"),
+    VIO_FIELD("vioObsYawDd"),
+    VIO_FIELD("vioEstXCm"),
+    VIO_FIELD("vioEstYCm"),
+    VIO_FIELD("vioEstVxCms"),
+    VIO_FIELD("vioEstVyCms"),
+    VIO_FIELD("vioEstYawDd"),
+    VIO_FIELD("vioInnovXCm"),
+    VIO_FIELD("vioInnovYCm"),
+    VIO_FIELD("vioInnovYawDd"),
+    VIO_FIELD("vioXyStatus"),
+    VIO_FIELD("vioOdomQual"),
+    VIO_FIELD("vioFuseAgeMs"),
+    VIO_FIELD("vioXyEpoch"),
+    VIO_FIELD("vioObsMask"),
+    VIO_FIELD("vioTgtXCm"),
+    VIO_FIELD("vioTgtYCm"),
+    VIO_FIELD("vioTgtVxCms"),
+    VIO_FIELD("vioTgtVyCms"),
+    VIO_FIELD("vioCmdRollDd"),
+    VIO_FIELD("vioCmdPitchDd"),
+    VIO_FIELD("vioHoldState"),
+    VIO_FIELD("vioHoldLocks"),
+#undef VIO_FIELD
+#endif
 };
 
 #ifdef USE_GPS
@@ -538,6 +610,11 @@ typedef struct blackboxMainState_s {
     int16_t navHeading;
     uint16_t navTargetHeading;
     int16_t navSurface;
+#ifdef USE_MICOVIO
+    int32_t vioRange[VIO_RANGE_FIELD_COUNT];
+    int32_t vioOdom[VIO_ODOM_FIELD_COUNT];
+    int32_t vioHold[VIO_HOLD_FIELD_COUNT];
+#endif
 } blackboxMainState_t;
 
 typedef struct blackboxGpsState_s {
@@ -838,9 +915,15 @@ static void blackboxSetState(BlackboxState newState)
         xmitState.headerIndex = 0;
         break;
     case BLACKBOX_STATE_RUNNING:
+#ifdef USE_MICOVIO_LOG
+        micovioLogSetHeaderComplete();
+#endif
         blackboxSlowFrameIterationTimer = blackboxSInterval; //Force a slow frame to be written on the first iteration
         break;
     case BLACKBOX_STATE_SHUTTING_DOWN:
+#ifdef USE_MICOVIO_LOG
+        micovioLogStop();
+#endif
         xmitState.u.startTime = millis();
         break;
     default:
@@ -1042,6 +1125,12 @@ static void writeIntraframe(void)
         }
     }
 
+#ifdef USE_MICOVIO
+    blackboxWriteSignedVBArray(blackboxCurrent->vioRange, VIO_RANGE_FIELD_COUNT);
+    blackboxWriteSignedVBArray(blackboxCurrent->vioOdom, VIO_ODOM_FIELD_COUNT);
+    blackboxWriteSignedVBArray(blackboxCurrent->vioHold, VIO_HOLD_FIELD_COUNT);
+#endif
+
     //Rotate our history buffers:
 
     //The current state becomes the new "before" state
@@ -1217,6 +1306,11 @@ static void writeInterframe(void)
 #endif
 
     if (testBlackboxCondition(FLIGHT_LOG_FIELD_CONDITION_RSSI)) {
+        // RSSI is the ninth optional field when all sensors are logged.
+        if (optionalFieldCount == ARRAYLEN(deltas)) {
+            blackboxWriteTag8_8SVB(deltas, optionalFieldCount);
+            optionalFieldCount = 0;
+        }
         deltas[optionalFieldCount++] = (int32_t) blackboxCurrent->rssi - blackboxLast->rssi;
     }
 
@@ -1299,6 +1393,17 @@ static void writeInterframe(void)
             blackboxWriteSignedVB(blackboxHistory[0]->navAccNEU[x] - (blackboxHistory[1]->navAccNEU[x] + blackboxHistory[2]->navAccNEU[x]) / 2);
         }
     }
+
+#ifdef USE_MICOVIO
+    arraySubInt32(deltas, blackboxCurrent->vioRange, blackboxLast->vioRange, VIO_RANGE_FIELD_COUNT);
+    blackboxWriteTag8_8SVB(deltas, VIO_RANGE_FIELD_COUNT);
+    for (unsigned first = 0; first < VIO_ODOM_FIELD_COUNT; first += 8) {
+        arraySubInt32(deltas, &blackboxCurrent->vioOdom[first], &blackboxLast->vioOdom[first], 8);
+        blackboxWriteTag8_8SVB(deltas, 8);
+    }
+    arraySubInt32(deltas, blackboxCurrent->vioHold, blackboxLast->vioHold, VIO_HOLD_FIELD_COUNT);
+    blackboxWriteTag8_8SVB(deltas, VIO_HOLD_FIELD_COUNT);
+#endif
 
     //Rotate our history buffers
     blackboxHistory[2] = blackboxHistory[1];
@@ -1747,6 +1852,56 @@ static void loadMainState(timeUs_t currentTimeUs)
     }
     blackboxCurrent->navTargetHeading = navDesiredHeading;
     blackboxCurrent->navSurface = navActualSurface;
+
+#ifdef USE_MICOVIO
+    const micoVioObservation_t *vio = micoVioGetObservation();
+    navAglEstimate_t agl;
+    navigationGetAglEstimate(&agl);
+    int32_t *range = blackboxCurrent->vioRange;
+    range[VIO_RANGE_RAW_CM] = vio->distanceReceived ? vio->distanceCm : -1;
+    range[VIO_RANGE_TILT_CM] = detectedSensors[SENSOR_INDEX_RANGEFINDER] == RANGEFINDER_MICOVIO
+        ? rangefinderGetLatestAltitude() : RANGEFINDER_OUT_OF_RANGE;
+    range[VIO_AGL_CM] = lrintf(agl.altitude);
+    range[VIO_AGL_VEL_CMS] = lrintf(agl.velocity);
+    range[VIO_AGL_QUAL] = agl.quality;
+    range[VIO_SURFACE_REL] = lrintf(agl.surfaceReliability * 1000.0f);
+    range[VIO_RANGE_AGE_MS] = vio->distanceReceived
+        ? (int32_t)(((uint32_t)currentTimeUs - vio->distanceRxTimeUs) / 1000U) : -1;
+    range[VIO_SIGNAL_QUAL] = vio->distanceReceived ? vio->distanceQuality : -1;
+
+    const navMicoVioEstimate_t *local = navMicoVioEstimate();
+    int32_t *odom = blackboxCurrent->vioOdom;
+    // Invalid wire observations are represented by zero with the corresponding mask bit clear.
+    // Bound before float-to-integer conversion so corrupt but finite input cannot overflow a P delta.
+    const bool positionOK = vio->positionValid && fabsf(vio->northCm) < 100000000.0f && fabsf(vio->eastCm) < 100000000.0f;
+    odom[VIO_OBS_X_CM] = positionOK ? lrintf(vio->northCm) : 0;
+    odom[VIO_OBS_Y_CM] = positionOK ? lrintf(vio->eastCm) : 0;
+    odom[VIO_OBS_YAW_DD] = vio->yawValid ? lrintf(vio->yawDegrees * 10) : 0;
+    odom[VIO_EST_X_CM] = lrintf(local->xCm);
+    odom[VIO_EST_Y_CM] = lrintf(local->yCm);
+    odom[VIO_EST_VX_CMS] = lrintf(local->vxCms);
+    odom[VIO_EST_VY_CMS] = lrintf(local->vyCms);
+    odom[VIO_EST_YAW_DD] = lrintf(local->yawDeg * 10);
+    odom[VIO_INNOV_X_CM] = lrintf(local->innovationXCm);
+    odom[VIO_INNOV_Y_CM] = lrintf(local->innovationYCm);
+    odom[VIO_INNOV_YAW_DD] = lrintf(local->innovationYawDeg * 10);
+    odom[VIO_XY_STATUS] = local->status;
+    odom[VIO_ODOM_QUALITY] = micoVioGetStats()->odometryFrames ? vio->quality : -1;
+    odom[VIO_FUSE_AGE_MS] = local->acceptedCount ? (int32_t)(((uint32_t)currentTimeUs - local->lastAcceptedRxUs) / 1000U) : -1;
+    odom[VIO_XY_EPOCH] = local->epoch & INT32_MAX;
+    odom[VIO_OBS_MASK] = (positionOK ? 1 : 0) | (vio->yawValid ? 2 : 0);
+
+    const navMicoVioHold_t *hold = navMicoVioHold();
+    int32_t *command = blackboxCurrent->vioHold;
+    command[VIO_HOLD_X_CM] = lrintf(hold->targetX);
+    command[VIO_HOLD_Y_CM] = lrintf(hold->targetY);
+    command[VIO_HOLD_VX_CMS] = lrintf(hold->targetVx);
+    command[VIO_HOLD_VY_CMS] = lrintf(hold->targetVy);
+    command[VIO_HOLD_ROLL_DD] = hold->rollDd;
+    command[VIO_HOLD_PITCH_DD] = hold->pitchDd;
+    command[VIO_HOLD_STATE] = hold->status;
+    command[VIO_HOLD_LOCKS] = hold->locks & INT32_MAX;
+#endif
 }
 
 /**
@@ -1774,6 +1929,7 @@ static bool sendFieldDefinition(char mainFrameChar, char deltaFrameChar, const v
     const blackboxFieldDefinition_t *def;
     unsigned int headerCount;
     static bool needComma = false;
+    static unsigned tag8RunLength;
     size_t definitionStride = (char*) secondFieldDefinition - (char*) fieldDefinitions;
     size_t conditionsStride = (char*) secondCondition - (char*) conditions;
 
@@ -1804,6 +1960,7 @@ static bool sendFieldDefinition(char mainFrameChar, char deltaFrameChar, const v
 
         xmitState.u.fieldIndex++;
         needComma = false;
+        tag8RunLength = 0;
     }
 
     // The longest we expect an integer to be as a string:
@@ -1848,8 +2005,17 @@ static bool sendFieldDefinition(char mainFrameChar, char deltaFrameChar, const v
                     blackboxPrintf("[%d]", def->fieldNameIndex);
                 }
             } else {
-                //The other headers are integers
-                blackboxPrintf("%d", def->arr[xmitState.headerIndex - 1]);
+                int value = def->arr[xmitState.headerIndex - 1];
+                if (deltaFrameChar == 'P' && xmitState.headerIndex == BLACKBOX_DELTA_FIELD_HEADER_COUNT - 1) {
+                    // With eight preceding sensor fields, RSSI is a standalone signed VB.
+                    // Advertising it as such also distinguishes these logs from older INAV
+                    // logs which sometimes omitted the ninth value.
+                    if (conditions[conditionsStride * xmitState.u.fieldIndex] == CONDITION(RSSI) && tag8RunLength == 8) {
+                        value = ENCODING(SIGNED_VB);
+                    }
+                    tag8RunLength = (value == ENCODING(TAG8_8SVB)) ? tag8RunLength + 1 : 0;
+                }
+                blackboxPrintf("%d", value);
             }
         }
     }
@@ -2303,7 +2469,15 @@ void blackboxUpdate(timeUs_t currentTimeUs)
 
     // Did we run out of room on the device? Stop!
     if (isBlackboxDeviceFull()) {
-        blackboxSetState(BLACKBOX_STATE_STOPPED);
+#ifdef USE_MICOVIO_LOG
+        if (blackboxDeviceIsPaired()) {
+            // Freeze the RX accounting and let the paired writer retire its handles.
+            blackboxFinish();
+        } else
+#endif
+        {
+            blackboxSetState(BLACKBOX_STATE_STOPPED);
+        }
     }
 }
 

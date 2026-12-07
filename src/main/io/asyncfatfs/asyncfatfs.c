@@ -38,7 +38,11 @@
     #define ONLY_EXPOSE_FOR_TESTING static
 #endif
 
+#ifdef USE_MICOVIO
+#define AFATFS_NUM_CACHE_SECTORS 16 // Two appenders and their FAT chains share this cache.
+#else
 #define AFATFS_NUM_CACHE_SECTORS 8
+#endif
 
 // FAT filesystems are allowed to differ from these parameters, but we choose not to support those weird filesystems:
 #define AFATFS_SECTOR_SIZE  512
@@ -72,6 +76,12 @@
 #define AFATFS_FILE_MODE_CREATE           16
 // The file's directory entry should be locked in cache so we can read it with no latency:
 #define AFATFS_FILE_MODE_RETAIN_DIRECTORY 32
+// Allocate aligned runs from the freefile; several appenders may own disjoint runs.
+#ifdef USE_MICOVIO
+#define AFATFS_FILE_MODE_POOLED           64
+#else
+#define AFATFS_FILE_MODE_POOLED           0
+#endif
 
 // Open the cache sector for read access (it will be read from disk)
 #define AFATFS_CACHE_READ         1
@@ -237,6 +247,9 @@ typedef enum {
     AFATFS_APPEND_SUPERCLUSTER_PHASE_INIT = 0,
     AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FREEFILE_DIRECTORY,
     AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FAT,
+#if AFATFS_FILE_MODE_POOLED
+    AFATFS_APPEND_SUPERCLUSTER_PHASE_LINK_PREVIOUS,
+#endif
     AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY,
 } afatfsAppendSuperclusterPhase_e;
 
@@ -837,6 +850,15 @@ bool afatfs_flush(void)
     return true;
 }
 
+#ifdef USE_MICOVIO
+// afatfs_flush() may return true while a sector is in flight or locked.
+// After both file close callbacks, wait until the backend accepts new I/O.
+bool afatfs_isSynchronized(void)
+{
+    return (afatfs.cacheDirtyEntries == 0) && !afatfs.cacheFlushInProgress && sdcard_poll();
+}
+#endif
+
 /**
  * Returns true if either the freefile or the regular cluster pool has been exhausted during a previous write operation.
  */
@@ -1293,6 +1315,18 @@ static afatfsOperationStatus_e afatfs_fileGetNextCluster(afatfsFilePtr_t file, u
 #ifndef AFATFS_USE_FREEFILE
     (void) file;
 #else
+    if (file->mode & AFATFS_FILE_MODE_POOLED) {
+        if ((currentCluster + 1) % afatfs_fatEntriesPerSector()) {
+            *nextCluster = currentCluster + 1;  // Within this aligned run.
+        } else if (file->physicalSize - file->cursorOffset <= afatfs_clusterSize()) {
+            *nextCluster = 0;  // Newly created pooled files know their exact allocated size.
+        } else {
+            // During a seek/read across an internal boundary another log may
+            // own the adjacent physical run. Only the FAT gives the next one.
+            return afatfs_FATGetNextCluster(0, currentCluster, nextCluster);
+        }
+        return AFATFS_OPERATION_SUCCESS;
+    }
     if ((file->mode & AFATFS_FILE_MODE_CONTIGUOUS) != 0) {
         uint32_t freeFileStart = afatfs.freeFile.firstCluster;
 
@@ -1670,7 +1704,7 @@ static afatfsOperationStatus_e afatfs_appendSuperclusterContinue(afatfsFile_t *f
             if (opState->previousCluster == 0) {
                 // This is the new first cluster in the file so we need to update the directory entry
                 file->firstCluster = file->cursorCluster;
-            } else {
+            } else if (file->mode & AFATFS_FILE_MODE_CONTIGUOUS) {
                 /*
                  * We also need to update the FAT of the supercluster that used to end the file so that it no longer
                  * terminates there
@@ -1694,10 +1728,27 @@ static afatfsOperationStatus_e afatfs_appendSuperclusterContinue(afatfsFile_t *f
             status = afatfs_FATFillWithPattern(AFATFS_FAT_PATTERN_TERMINATED_CHAIN, &opState->fatRewriteStartCluster, opState->fatRewriteEndCluster);
 
             if (status == AFATFS_OPERATION_SUCCESS) {
+#if AFATFS_FILE_MODE_POOLED
+                if ((file->mode & AFATFS_FILE_MODE_POOLED) && opState->previousCluster) {
+                    opState->phase = AFATFS_APPEND_SUPERCLUSTER_PHASE_LINK_PREVIOUS;
+                    goto doMore;
+                }
+#endif
                 opState->phase = AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY;
                 goto doMore;
             }
         break;
+#if AFATFS_FILE_MODE_POOLED
+        case AFATFS_APPEND_SUPERCLUSTER_PHASE_LINK_PREVIOUS:
+            // The new run now has its own end marker. Link only our former
+            // tail to it, leaving all intervening files' FAT entries alone.
+            status = afatfs_FATSetNextCluster(opState->previousCluster, opState->fatRewriteEndCluster - afatfs_fatEntriesPerSector());
+            if (status == AFATFS_OPERATION_SUCCESS) {
+                opState->phase = AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY;
+                goto doMore;
+            }
+        break;
+#endif
         case AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY:
             // Update the fileSize/firstCluster in the directory entry for the file
             status = afatfs_saveDirectoryEntry(file, AFATFS_SAVE_DIRECTORY_NORMAL);
@@ -1707,6 +1758,9 @@ static afatfsOperationStatus_e afatfs_appendSuperclusterContinue(afatfsFile_t *f
     }
 
     if ((status == AFATFS_OPERATION_FAILURE || status == AFATFS_OPERATION_SUCCESS) && file->operation.operation == AFATFS_FILE_OPERATION_APPEND_SUPERCLUSTER) {
+        if (file->mode & AFATFS_FILE_MODE_POOLED) {
+            afatfs.freeFile.operation.operation = AFATFS_FILE_OPERATION_NONE;
+        }
         file->operation.operation = AFATFS_FILE_OPERATION_NONE;
     }
 
@@ -1742,6 +1796,13 @@ static afatfsOperationStatus_e afatfs_appendSupercluster(afatfsFilePtr_t file)
         return AFATFS_OPERATION_FAILURE;
     }
 
+    if (file->mode & AFATFS_FILE_MODE_POOLED) {
+        if (afatfs_fileIsBusy(&afatfs.freeFile)) {
+            return AFATFS_OPERATION_IN_PROGRESS;
+        }
+        afatfs.freeFile.operation.operation = AFATFS_FILE_OPERATION_LOCKED;
+    }
+
     afatfsAppendSupercluster_t *opState = &file->operation.state.appendSupercluster;
 
     file->operation.operation = AFATFS_FILE_OPERATION_APPEND_SUPERCLUSTER;
@@ -1762,7 +1823,7 @@ static afatfsOperationStatus_e afatfs_appendFreeCluster(afatfsFilePtr_t file)
     afatfsOperationStatus_e status;
 
 #ifdef AFATFS_USE_FREEFILE
-    if ((file->mode & AFATFS_FILE_MODE_CONTIGUOUS) != 0) {
+    if (file->mode & (AFATFS_FILE_MODE_CONTIGUOUS | AFATFS_FILE_MODE_POOLED)) {
         // Steal the first cluster from the beginning of the freefile if we can
         status = afatfs_appendSupercluster(file);
     } else
@@ -1880,7 +1941,7 @@ static uint8_t* afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_t file)
         }
 
         // In contiguous append mode, we'll pre-erase the whole supercluster
-        if ((file->mode & (AFATFS_FILE_MODE_APPEND | AFATFS_FILE_MODE_CONTIGUOUS)) == (AFATFS_FILE_MODE_APPEND | AFATFS_FILE_MODE_CONTIGUOUS)) {
+        if ((file->mode & AFATFS_FILE_MODE_APPEND) && (file->mode & (AFATFS_FILE_MODE_CONTIGUOUS | AFATFS_FILE_MODE_POOLED))) {
             uint32_t cursorOffsetInSupercluster = file->cursorOffset & (afatfs_superClusterSize() - 1);
 
             eraseBlockCount = afatfs_fatEntriesPerSector() * afatfs.sectorsPerCluster - cursorOffsetInSupercluster / AFATFS_SECTOR_SIZE;
@@ -2462,7 +2523,7 @@ static afatfsOperationStatus_e afatfs_ftruncateContinue(afatfsFilePtr_t file, bo
         break;
 #endif
         case AFATFS_TRUNCATE_FILE_ERASE_FAT_CHAIN_NORMAL:
-            while (!afatfs_FATIsEndOfChainMarker(opState->currentCluster)) {
+            while (opState->currentCluster != 0 && !afatfs_FATIsEndOfChainMarker(opState->currentCluster)) {
                 uint32_t nextCluster;
 
                 status = afatfs_FATGetNextCluster(0, opState->currentCluster, &nextCluster);
@@ -2543,10 +2604,10 @@ bool afatfs_ftruncate(afatfsFilePtr_t file, afatfsFileCallback_t callback)
 
     // We'll drop the cluster chain from the directory entry immediately
     file->firstCluster = 0;
+    afatfs_fseek(file, 0, AFATFS_SEEK_SET);
+    // Rewinding snapshots the old cursor as the logical EOF; discard it.
     file->logicalSize = 0;
     file->physicalSize = 0;
-
-    afatfs_fseek(file, 0, AFATFS_SEEK_SET);
 
     return true;
 }
@@ -2702,7 +2763,7 @@ static void afatfs_createFileContinue(afatfsFile_t *file)
 #endif
             } else {
                 // We can't guarantee that the existing file contents are contiguous
-                file->mode &= ~AFATFS_FILE_MODE_CONTIGUOUS;
+                file->mode &= ~(AFATFS_FILE_MODE_CONTIGUOUS | AFATFS_FILE_MODE_POOLED);
 
                 // Seek to the end of the file if it is in append mode
                 if ((file->mode & AFATFS_FILE_MODE_APPEND) != 0) {
@@ -3012,6 +3073,8 @@ bool afatfs_chdir(afatfsFilePtr_t directory)
  * ws   If the file is already non-empty or freefile support is not compiled in then it will fall back to non-contiguous
  *      operation.
  *
+ * ap - Append to a new file in shared supercluster runs, falling back to regular append for existing files.
+ *
  * All other mode strings are illegal. In particular, don't add "b" to the end of the mode string.
  *
  * Returns false if the the open failed really early (out of file handles).
@@ -3041,6 +3104,11 @@ bool afatfs_fopen(const char *filename, const char *mode, afatfsFileCallback_t c
                 fileMode |= AFATFS_FILE_MODE_WRITE;
             }
         break;
+#if defined(AFATFS_USE_FREEFILE) && AFATFS_FILE_MODE_POOLED
+        case 'p':
+            fileMode |= AFATFS_FILE_MODE_POOLED | AFATFS_FILE_MODE_RETAIN_DIRECTORY;
+        break;
+#endif
         case 's':
 #ifdef AFATFS_USE_FREEFILE
             fileMode |= AFATFS_FILE_MODE_CONTIGUOUS | AFATFS_FILE_MODE_RETAIN_DIRECTORY;

@@ -85,6 +85,9 @@ afatfsOperationStatus_e afatfs_findNext(afatfsFilePtr_t directory, afatfsFinder_
 void afatfs_findLast(afatfsFilePtr_t directory);
 
 bool afatfs_flush(void);
+#ifdef USE_MICOVIO
+bool afatfs_isSynchronized(void);
+#endif
 void afatfs_init(void);
 bool afatfs_destroy(bool dirty);
 void afatfs_poll(void);
