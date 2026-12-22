@@ -210,6 +210,7 @@ bool rangefinderInit(void)
     rangefinder.dev.init(&rangefinder.dev);
     rangefinder.rawAltitude = RANGEFINDER_OUT_OF_RANGE;
     rangefinder.calculatedAltitude = RANGEFINDER_OUT_OF_RANGE;
+    rangefinder.calculatedAltitudeF = RANGEFINDER_OUT_OF_RANGE;
     rangefinder.maxTiltCos = cos_approx(DECIDEGREES_TO_RADIANS(rangefinder.dev.detectionConeExtendedDeciDegrees / 2.0f));
     rangefinder.lastValidResponseTimeMs = millis();
 
@@ -289,8 +290,10 @@ bool rangefinderProcess(float cosTiltAngle)
     */
     if (cosTiltAngle < rangefinder.maxTiltCos || rangefinder.rawAltitude < 0) {
         rangefinder.calculatedAltitude = RANGEFINDER_OUT_OF_RANGE;
+        rangefinder.calculatedAltitudeF = RANGEFINDER_OUT_OF_RANGE;
     } else {
-        rangefinder.calculatedAltitude = rangefinder.rawAltitude * cosTiltAngle;
+        rangefinder.calculatedAltitudeF = (float)rangefinder.rawAltitude * cosTiltAngle;
+        rangefinder.calculatedAltitude = lrintf(rangefinder.calculatedAltitudeF);
     }
 
     return true;
@@ -303,6 +306,11 @@ bool rangefinderProcess(float cosTiltAngle)
 int32_t rangefinderGetLatestAltitude(void)
 {
     return rangefinder.calculatedAltitude;
+}
+
+float rangefinderGetLatestAltitudeFloat(void)
+{
+    return rangefinder.calculatedAltitudeF;
 }
 
 int32_t rangefinderGetLatestRawAltitude(void) {

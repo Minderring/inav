@@ -32,6 +32,13 @@
 #include "build/build_config.h"
 #include "build/debug.h"
 
+#include "drivers/time.h"
+#include "fc/runtime_config.h"
+
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio.h"
+#endif
+
 #include "navigation/navigation.h"
 #include "navigation/navigation_private.h"
 #include "navigation/navigation_pos_estimator_private.h"
@@ -65,14 +72,22 @@ void updatePositionEstimator_SurfaceTopic(timeUs_t currentTimeUs, float newSurfa
         newReliabilityMeasurement = 1;
         surfaceMeasurementWithinRange = true;
         posEstimator.surface.alt = newSurfaceAlt;
+#ifdef USE_MICOVIO
+        if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
+            posEstimator.est.aglBridge.lastSampleInvalid = false;
+        }
+#endif
     }
 #ifdef USE_MICOVIO
     else if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
-        // The adapter reports loss once. Retire the previous observation now,
-        // then let subsequent good observations build confidence again.
-        posEstimator.surface.alt = RANGEFINDER_OUT_OF_RANGE;
-        posEstimator.surface.reliability = 0.0f;
-        return;
+        posEstimator.est.aglBridge.lastSampleInvalid = true;
+        // Only hard stream timeout (RANGEFINDER_HARDWARE_FAILURE) immediately zeroes reliability.
+        // Single-frame out-of-range glitches decay smoothly via RANGEFINDER_RELIABILITY_RC_CONSTANT.
+        if (rangefinderGetLatestRawAltitude() == RANGEFINDER_HARDWARE_FAILURE) {
+            posEstimator.surface.alt = RANGEFINDER_OUT_OF_RANGE;
+            posEstimator.surface.reliability = 0.0f;
+            return;
+        }
     }
 #endif
 
@@ -99,18 +114,60 @@ void updatePositionEstimator_SurfaceTopic(timeUs_t currentTimeUs, float newSurfa
 #define AGL_GLOBAL_FREQUENCY           0.8f  // rad/s
 #define AGL_GLOBAL_CORRECTION_CMSS   100.0f
 #define AGL_NO_REFERENCE_DAMPING_HZ    1.0f
-#define AGL_ACCEL_BIAS_LIMIT_CMSS     15.0f
-#define AGL_ACCEL_BIAS_TAU_S           2.0f
+#define AGL_ACCEL_BIAS_W               1.5f  // independent Z accel bias gain (1/s^3)
+#define AGL_ACCEL_BIAS_LIMIT_CMSS    150.0f  // cm/s^2
+#define AGL_ACCEL_BIAS_MIN_ALT_CM     10.0f  // freeze Z bias learning on/near ground to ignore floor normal force
 #define AGL_RANGE_RAMP_S               0.4f
 #define AGL_GLOBAL_RESET_CM           10.0f  // unexpected change within one estimator tick
+#define AGL_ODOM_Z_OFFSET_TAU_S        1.5f  // anchor datum offset ToF - Z-KF alt
+#define AGL_ODOM_Z_STEP_TAU_S          0.15f // fast-track steps/tables when |ToF - odomAgl| > 6 cm
+#define AGL_ODOM_Z_STEP_THRESH_CM      6.0f
+#define AGL_ODOM_Z_STEP_HOLD_S         0.8f
+#define AGL_ODOM_Z_STEP_EXIT_CM        1.0f
+
+static bool micoVioGetVerticalCm(uint32_t nowUs, float *altCm, float *velCms, uint32_t *epoch)
+{
+    if (!navMicoVioVerticalValid(nowUs)) {
+        return false;
+    }
+    const navMicoVioVertical_t *v = navMicoVioVertical();
+    const float dtExt = constrainf((float)(int32_t)(nowUs - v->pubTimeUs) * 1e-6f, 0.0f, 0.03f);
+    *altCm = v->altCm + v->velCms * dtExt;
+    *velCms = v->velCms;
+    *epoch = v->epoch;
+    return true;
+}
+
+static float micoVioAglAccelZ(void)
+{
+    // Decouple AGL vertical integration from Baro-driven posEstimator.imu.accelBias.z.
+    const float rawZ = navIsCalibrationComplete()
+        ? (posEstimator.imu.accelNEU.z - posEstimator.imu.accelBias.z)
+        : posEstimator.imu.accelNEU.z;
+    return rawZ * posEstimator.imu.accWeightFactor + posEstimator.est.aglBridge.aglAccelBias;
+}
 
 static void bridgeMicoVioRangeLoss(const estimationContext_t *ctx, bool entering, float previousAlt, float previousVel)
 {
     navPositionEstimatorESTIMATE_t *est = &posEstimator.est;
     navMicoVioAglBridge_t *bridge = &est->aglBridge;
     const float dt = ctx->dt;
-    bridge->rangeAccelCorrection /= 1.0f + dt / AGL_ACCEL_BIAS_TAU_S;
-    float accel = posEstimator.imu.accelNEU.z * posEstimator.imu.accWeightFactor + bridge->rangeAccelCorrection;
+    float accel = micoVioAglAccelZ();
+
+    // Primary range-loss bridge: use delayed Z-KF + anchored datum offset before falling back to Baro.
+    float odomAltCm, odomVelCms;
+    uint32_t odomEpoch;
+    if (bridge->hasOdomAglOffset && micoVioGetVerticalCm(micros(), &odomAltCm, &odomVelCms, &odomEpoch) &&
+        odomEpoch == bridge->odomEpoch) {
+        est->aglAlt = odomAltCm + bridge->odomAglOffset;
+        est->aglVel = odomVelCms;
+        bridge->odomZActive = true;
+        bridge->lossAge = 0;
+        bridge->previousGlobalAlt = est->pos.z;
+        bridge->hasGlobalReference = false;
+        return;
+    }
+    bridge->hasOdomAglOffset = false;
     const bool globalAvailable = (ctx->newFlags & (EST_BARO_VALID | EST_GPS_Z_VALID)) &&
         est->epv < positionEstimationConfig()->max_eph_epv;
     const float globalStep = est->pos.z - bridge->previousGlobalAlt;
@@ -159,6 +216,9 @@ void estimationCalculateAGL(estimationContext_t * ctx)
     const navAGLEstimateQuality_e previousQuality = posEstimator.est.aglQual;
     const float previousAlt = posEstimator.est.aglAlt;
     const float previousVel = posEstimator.est.aglVel;
+    if (useMicoVio) {
+        posEstimator.est.aglBridge.odomZActive = false;
+    }
 #endif
     if ((ctx->newFlags & EST_SURFACE_VALID) && (ctx->newFlags & EST_BARO_VALID)) {
         navAGLEstimateQuality_e newAglQuality = posEstimator.est.aglQual;
@@ -222,46 +282,100 @@ void estimationCalculateAGL(estimationContext_t * ctx)
                 posEstimator.est.aglVel = 0;
                 posEstimator.est.aglOffset = 0;
             }
+#ifdef USE_MICOVIO
+            if (useMicoVio) {
+                pt1FilterReset(&posEstimator.est.aglBridge.aglVelFilter, posEstimator.est.aglVel);
+            }
+#endif
         }
 
         // Update estimate
+#ifdef USE_MICOVIO
+        const float aglAccelZ = useMicoVio
+            ? micoVioAglAccelZ()
+            : (posEstimator.imu.accelNEU.z * posEstimator.imu.accWeightFactor);
+#else
+        const float aglAccelZ = posEstimator.imu.accelNEU.z * posEstimator.imu.accWeightFactor;
+#endif
         posEstimator.est.aglAlt += posEstimator.est.aglVel * ctx->dt;
-        posEstimator.est.aglAlt += posEstimator.imu.accelNEU.z * sq(ctx->dt) / 2.0f * posEstimator.imu.accWeightFactor;
-        posEstimator.est.aglVel += posEstimator.imu.accelNEU.z * ctx->dt * posEstimator.imu.accWeightFactor;
+        posEstimator.est.aglAlt += aglAccelZ * sq(ctx->dt) / 2.0f;
+        posEstimator.est.aglVel += aglAccelZ * ctx->dt;
 
         // Apply correction
         if (posEstimator.est.aglQual == SURFACE_QUAL_HIGH) {
-            // Correct estimate from rangefinder
-            const float surfaceResidual = posEstimator.surface.alt - posEstimator.est.aglAlt;
-            const float bellCurveScaler = scaleRangef(bellCurve(surfaceResidual, 75.0f), 0.0f, 1.0f, 0.1f, 1.0f);
-
-            const float velocityInnovation = surfaceResidual * positionEstimationConfig()->w_z_surface_v * sq(bellCurveScaler) * sq(posEstimator.surface.reliability);
-            float correctionDt = ctx->dt;
 #ifdef USE_MICOVIO
-            if (useMicoVio && posEstimator.est.aglBridge.recoveryRemaining > 0) {
-                correctionDt *= 1.0f - posEstimator.est.aglBridge.recoveryRemaining / AGL_RANGE_RAMP_S;
-                posEstimator.est.aglBridge.recoveryRemaining = MAX(0.0f, posEstimator.est.aglBridge.recoveryRemaining - ctx->dt);
-            } else if (useMicoVio) {
-                // The slow, bounded part of the velocity innovation estimates
-                // the acceleration correction lost when range updates stop.
-                const float sample = constrainf(velocityInnovation, -AGL_ACCEL_BIAS_LIMIT_CMSS, AGL_ACCEL_BIAS_LIMIT_CMSS);
-                posEstimator.est.aglBridge.rangeAccelCorrection += ctx->dt / (AGL_ACCEL_BIAS_TAU_S + ctx->dt) *
-                    (sample - posEstimator.est.aglBridge.rangeAccelCorrection);
-            }
+            if (useMicoVio && posEstimator.est.aglBridge.lastSampleInvalid) {
+                // Coast cleanly on IMU + aglAccelBias across a single-frame ToF dropout.
+            } else
 #endif
-            posEstimator.est.aglAlt += surfaceResidual * positionEstimationConfig()->w_z_surface_p * bellCurveScaler * posEstimator.surface.reliability * correctionDt;
-            posEstimator.est.aglVel += velocityInnovation * correctionDt;
+            {
+                // Keep native ToF complementary + aglAccelBias tracking as hot fallback,
+                // while low-pass anchoring delayed Z-KF datum offset to ToF.
+#ifdef USE_MICOVIO
+                if (useMicoVio) {
+                    navMicoVioAglBridge_t *bridge = &posEstimator.est.aglBridge;
+                    float odomAltCm, odomVelCms;
+                    uint32_t odomEpoch;
+                    if (micoVioGetVerticalCm(micros(), &odomAltCm, &odomVelCms, &odomEpoch)) {
+                        if (!bridge->hasOdomAglOffset || odomEpoch != bridge->odomEpoch) {
+                            bridge->odomAglOffset = posEstimator.surface.alt - odomAltCm;
+                            bridge->odomEpoch = odomEpoch;
+                            bridge->hasOdomAglOffset = true;
+                            bridge->odomStepFastRemaining = 0.0f;
+                        } else {
+                            const float offErr = posEstimator.surface.alt - (odomAltCm + bridge->odomAglOffset);
+                            if (fabsf(offErr) >= AGL_ODOM_Z_STEP_THRESH_CM) {
+                                bridge->odomStepFastRemaining = AGL_ODOM_Z_STEP_HOLD_S;
+                            }
+                            const bool fastTrack = bridge->odomStepFastRemaining > 0.0f && fabsf(offErr) > AGL_ODOM_Z_STEP_EXIT_CM;
+                            const float offTau = fastTrack ? AGL_ODOM_Z_STEP_TAU_S : AGL_ODOM_Z_OFFSET_TAU_S;
+                            bridge->odomAglOffset += (ctx->dt / (offTau + ctx->dt)) * offErr;
+                            bridge->odomStepFastRemaining = fastTrack ? MAX(0.0f, bridge->odomStepFastRemaining - ctx->dt) : 0.0f;
+                        }
+                    } else {
+                        bridge->hasOdomAglOffset = false;
+                        bridge->odomStepFastRemaining = 0.0f;
+                    }
+                }
+#endif
+                const float surfaceResidual = posEstimator.surface.alt - posEstimator.est.aglAlt;
+                const float bellCurveScaler = scaleRangef(bellCurve(surfaceResidual, 75.0f), 0.0f, 1.0f, 0.1f, 1.0f);
 
-            // Update estimate offset
-            if ((posEstimator.est.aglQual == SURFACE_QUAL_HIGH) && (posEstimator.est.epv < positionEstimationConfig()->max_eph_epv)) {
-                posEstimator.est.aglOffset = posEstimator.est.pos.z - pt1FilterGetLastOutput(&posEstimator.surface.avgFilter);
+                const float velocityInnovation = surfaceResidual * positionEstimationConfig()->w_z_surface_v * sq(bellCurveScaler) * sq(posEstimator.surface.reliability);
+                float correctionDt = ctx->dt;
+#ifdef USE_MICOVIO
+                if (useMicoVio && posEstimator.est.aglBridge.recoveryRemaining > 0) {
+                    correctionDt *= 1.0f - posEstimator.est.aglBridge.recoveryRemaining / AGL_RANGE_RAMP_S;
+                    posEstimator.est.aglBridge.recoveryRemaining = MAX(0.0f, posEstimator.est.aglBridge.recoveryRemaining - ctx->dt);
+                }
+                if (useMicoVio && ARMING_FLAG(ARMED) && posEstimator.est.aglAlt > AGL_ACCEL_BIAS_MIN_ALT_CM) {
+                    posEstimator.est.aglBridge.aglAccelBias = constrainf(
+                        posEstimator.est.aglBridge.aglAccelBias +
+                            surfaceResidual * AGL_ACCEL_BIAS_W * sq(bellCurveScaler) * sq(posEstimator.surface.reliability) * correctionDt,
+                        -AGL_ACCEL_BIAS_LIMIT_CMSS,
+                        AGL_ACCEL_BIAS_LIMIT_CMSS);
+                }
+#endif
+                posEstimator.est.aglAlt += surfaceResidual * positionEstimationConfig()->w_z_surface_p * bellCurveScaler * posEstimator.surface.reliability * correctionDt;
+                posEstimator.est.aglVel += velocityInnovation * correctionDt;
+
+                // Update estimate offset
+                if ((posEstimator.est.aglQual == SURFACE_QUAL_HIGH) && (posEstimator.est.epv < positionEstimationConfig()->max_eph_epv)) {
+                    posEstimator.est.aglOffset = posEstimator.est.pos.z - pt1FilterGetLastOutput(&posEstimator.surface.avgFilter);
+                }
             }
         }
         else if (posEstimator.est.aglQual == SURFACE_QUAL_MID) {
             // Correct estimate from altitude fused from rangefinder and global altitude
             const float estAltResidual = (posEstimator.est.pos.z - posEstimator.est.aglOffset) - posEstimator.est.aglAlt;
             const float surfaceResidual = posEstimator.surface.alt - posEstimator.est.aglAlt;
+#ifdef USE_MICOVIO
+            const float surfaceWeightScaler = (useMicoVio && posEstimator.est.aglBridge.lastSampleInvalid)
+                ? 0.0f
+                : (scaleRangef(bellCurve(surfaceResidual, 50.0f), 0.0f, 1.0f, 0.1f, 1.0f) * posEstimator.surface.reliability);
+#else
             const float surfaceWeightScaler = scaleRangef(bellCurve(surfaceResidual, 50.0f), 0.0f, 1.0f, 0.1f, 1.0f) * posEstimator.surface.reliability;
+#endif
             const float mixedResidual = surfaceResidual * surfaceWeightScaler + estAltResidual * (1.0f - surfaceWeightScaler);
 
             posEstimator.est.aglAlt += mixedResidual * positionEstimationConfig()->w_z_surface_p * ctx->dt;
@@ -293,6 +407,14 @@ void estimationCalculateAGL(estimationContext_t * ctx)
     DEBUG_SET(DEBUG_AGL, 1, posEstimator.est.aglQual);
     DEBUG_SET(DEBUG_AGL, 2, posEstimator.est.aglAlt);
     DEBUG_SET(DEBUG_AGL, 3, posEstimator.est.aglVel);
+#ifdef USE_MICOVIO
+    if (useMicoVio) {
+        DEBUG_SET(DEBUG_AGL, 4, posEstimator.est.aglBridge.odomZActive);
+        DEBUG_SET(DEBUG_AGL, 5, lrintf(posEstimator.est.aglBridge.odomAglOffset * 10.0f));
+        DEBUG_SET(DEBUG_AGL, 6, lrintf(navMicoVioVertical()->velCms * 10.0f));
+        DEBUG_SET(DEBUG_AGL, 7, lrintf(posEstimator.imu.accelBias.z));
+    }
+#endif
 
 #else
     UNUSED(ctx);

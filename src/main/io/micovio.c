@@ -164,9 +164,12 @@ static void decodeOdometry(uint32_t nowUs)
     observation.resetCounter = o.reset_counter;
     observation.quality = o.quality;
     observation.positionValid = false;
+    observation.positionVarianceValid = false;
+    observation.altitudeValid = false;
     observation.velocityValid = false;
     observation.yawValid = false;
-    observation.northCm = observation.eastCm = NAN;
+    observation.northCm = observation.eastCm = observation.altitudeCm = NAN;
+    observation.positionVarianceCm2 = NAN;
     observation.northVelocityCms = observation.eastVelocityCms = NAN;
     observation.yawDegrees = NAN;
     if (o.frame_id != MAV_FRAME_LOCAL_FRD || o.quality <= 0 || o.quality > 100) {
@@ -179,6 +182,17 @@ static void decodeOdometry(uint32_t nowUs)
         observation.northCm = north;
         observation.eastCm = east;
         observation.positionValid = true;
+    }
+    const float covX = o.pose_covariance[0];
+    const float covY = o.pose_covariance[6];
+    if (isfinite(covX) && isfinite(covY) && covX > 0.0f && covY > 0.0f && covX <= 1e4f && covY <= 1e4f) {
+        observation.positionVarianceCm2 = fmaxf(covX, covY) * 10000.0f;
+        observation.positionVarianceValid = true;
+    }
+    const float altitudeCm = -100.0f * o.z;
+    if (isfinite(altitudeCm) && fabsf(altitudeCm) <= 1e7f) {
+        observation.altitudeCm = altitudeCm;
+        observation.altitudeValid = true;
     }
     const float w = o.q[0], x = o.q[1], y = o.q[2], z = o.q[3];
     const float normSq = w*w + x*x + y*y + z*z;

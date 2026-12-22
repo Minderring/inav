@@ -49,6 +49,7 @@ typedef struct rangefinder_s {
     float maxTiltCos;
     int32_t rawAltitude;
     int32_t calculatedAltitude;
+    float calculatedAltitudeF;
     timeMs_t lastValidResponseTimeMs;
 } rangefinder_t;
 
@@ -57,6 +58,7 @@ extern rangefinder_t rangefinder;
 bool rangefinderInit(void);
 
 int32_t rangefinderGetLatestAltitude(void);
+float rangefinderGetLatestAltitudeFloat(void);
 int32_t rangefinderGetLatestRawAltitude(void);
 
 timeDelta_t rangefinderUpdate(void);

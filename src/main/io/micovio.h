@@ -36,10 +36,14 @@ typedef struct {
     int8_t quality;
     float northCm;
     float eastCm;
+    float altitudeCm;    // Upwards from local origin (-z * 100).
+    float positionVarianceCm2; // Max horizontal position variance from pose_covariance[0,6] (cm^2).
     float northVelocityCms;
     float eastVelocityCms;
     float yawDegrees;    // Clockwise from the local X axis.
     bool positionValid;
+    bool positionVarianceValid;
+    bool altitudeValid;
     bool velocityValid;
     bool yawValid;
 

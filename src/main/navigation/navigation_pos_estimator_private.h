@@ -61,6 +61,10 @@
 #define RANGEFINDER_RELIABILITY_HIGH_THRESHOLD  (0.75f)
 
 #define INAV_EST_VEL_F_CUT_HZ               3.0f
+#ifdef USE_MICOVIO
+#define INAV_MICOVIO_AGL_VEL_F_CUT_HZ       6.0f
+#define INAV_MICOVIO_AGL_VEL_ODOM_F_CUT_HZ  12.0f
+#endif
 
 typedef struct {
     timeUs_t    lastTriggeredTime;
@@ -102,10 +106,17 @@ typedef struct {
     float previousGlobalAlt;
     float globalValidAge;           // Seconds with uninterrupted valid global Z, saturated.
     float lossAge;                  // Seconds since the start of continuous range loss, saturated.
-    float rangeAccelCorrection;     // Low-frequency velocity innovation while trusted (cm/s^2).
+    float aglAccelBias;             // Independent ToF-driven Z accel bias, decoupled from Baro bias (cm/s^2).
     float recoveryRemaining;        // Seconds remaining in the range gain ramp.
+    float odomAglOffset;            // Complementary slow datum offset: ToF - Z-KF alt (cm).
+    float odomStepFastRemaining;    // Seconds remaining in fast ToF step-tracking latch.
+    pt1Filter_t aglVelFilter;       // Low-pass filter for published AGL vertical velocity.
+    uint32_t odomEpoch;
+    bool hasOdomAglOffset;
+    bool odomZActive;
     bool hasGlobalReference;
     bool hadTrustedRange;
+    bool lastSampleInvalid;         // True when latest ToF reading was out-of-range (coast briefly without wiping reliability).
 } navMicoVioAglBridge_t;
 #endif
 

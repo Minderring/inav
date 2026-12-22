@@ -916,7 +916,16 @@ static void publishEstimatedTopic(timeUs_t currentTimeUs)
 
             const float gpsCfEstimatedAltitudeError = STATE(GPS_FIX) ? posEstimator.gps.pos.z - posEstimator.est.pos.z : 0;
             navigationEstimateStatus_e aglStatus = (posEstimator.est.aglQual == SURFACE_QUAL_LOW) ? EST_USABLE : EST_TRUSTED;
-            updateActualAltitudeAndClimbRate(true, posEstimator.est.pos.z, filteredVelZ, posEstimator.est.aglAlt, posEstimator.est.aglVel, aglStatus, gpsCfEstimatedAltitudeError);
+            float aglVelPublished = posEstimator.est.aglVel;
+#ifdef USE_MICOVIO
+            if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
+                const float aglVelCutoffHz = posEstimator.est.aglBridge.odomZActive
+                    ? INAV_MICOVIO_AGL_VEL_ODOM_F_CUT_HZ
+                    : INAV_MICOVIO_AGL_VEL_F_CUT_HZ;
+                aglVelPublished = pt1FilterApply4(&posEstimator.est.aglBridge.aglVelFilter, posEstimator.est.aglVel, aglVelCutoffHz, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            }
+#endif
+            updateActualAltitudeAndClimbRate(true, posEstimator.est.pos.z, filteredVelZ, posEstimator.est.aglAlt, aglVelPublished, aglStatus, gpsCfEstimatedAltitudeError);
         }
         else {
             updateActualAltitudeAndClimbRate(false, posEstimator.est.pos.z, 0, posEstimator.est.aglAlt, 0, EST_NONE, 0);
@@ -957,9 +966,16 @@ bool isEstimatedAglTrusted(void) {
 void navigationGetAglEstimate(navAglEstimate_t *estimate)
 {
     estimate->altitude = posEstimator.est.aglAlt;
-    estimate->velocity = posEstimator.est.aglVel;
+    estimate->velocity = (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO)
+        ? pt1FilterGetLastOutput(&posEstimator.est.aglBridge.aglVelFilter)
+        : posEstimator.est.aglVel;
     estimate->quality = posEstimator.est.aglQual;
     estimate->surfaceReliability = posEstimator.surface.reliability;
+}
+
+bool navigationIsMicoVioOdomZActive(void)
+{
+    return posEstimator.est.aglBridge.odomZActive;
 }
 #endif
 
@@ -985,6 +1001,7 @@ void initializePositionEstimator(void)
     posEstimator.est.aglVel = 0;
 #ifdef USE_MICOVIO
     posEstimator.est.aglBridge = (navMicoVioAglBridge_t){0};
+    pt1FilterInit(&posEstimator.est.aglBridge.aglVelFilter, INAV_MICOVIO_AGL_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
     if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
         posEstimator.est.aglQual = SURFACE_QUAL_LOW;
         posEstimator.est.aglOffset = 0;
@@ -1029,7 +1046,7 @@ void updatePositionEstimator(void)
     updateIMUTopic(currentTimeUs);
 #ifdef USE_MICOVIO
     if (isImuReady() && gravityCalibrationComplete()) {
-        navMicoVioImu(currentTimeUs, posEstimator.imu.accelNEU.x, posEstimator.imu.accelNEU.y, attitude.values.yaw * 0.1f);
+        navMicoVioImu(currentTimeUs, posEstimator.imu.accelNEU.x, posEstimator.imu.accelNEU.y, attitude.values.yaw * 0.1f, posEstimator.imu.accelNEU.z - posEstimator.imu.accelBias.z);
     } else {
         navMicoVioImuUnavailable();
     }

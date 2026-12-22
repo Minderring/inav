@@ -52,6 +52,9 @@
 #include "io/gps.h"
 
 #include "navigation/navigation.h"
+#ifdef USE_MICOVIO
+#include "navigation/navigation_micovio_hold.h"
+#endif
 
 #include "rx/rx.h"
 
@@ -1009,15 +1012,22 @@ static uint8_t getHeadingHoldState(void)
 float pidHeadingHold(float dT)
 {
     float headingHoldRate;
+    float error;
 
-    /* Convert absolute error into relative to current heading */
-    int16_t error = DECIDEGREES_TO_DEGREES(attitude.values.yaw) - headingHoldTarget;
+#ifdef USE_MICOVIO
+    if (!navMicoVioHeadingErrorDeg(&error))
+#endif
+    {
+        /* Convert absolute error into relative to current heading */
+        int16_t intError = DECIDEGREES_TO_DEGREES(attitude.values.yaw) - headingHoldTarget;
 
-    /* Convert absolute error into relative to current heading */
-    if (error > 180) {
-        error -= 360;
-    } else if (error < -180) {
-        error += 360;
+        /* Convert absolute error into relative to current heading */
+        if (intError > 180) {
+            intError -= 360;
+        } else if (intError < -180) {
+            intError += 360;
+        }
+        error = intError;
     }
 
     /*

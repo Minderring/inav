@@ -19,16 +19,26 @@ typedef enum {
 // in [-180,180) degrees. Only TRACKING has a fully initialized velocity estimate.
 typedef struct {
     float xCm, yCm, vxCms, vyCms, yawDeg;
+    float accelBiasXCmss, accelBiasYCmss;                 // estimated LOCAL_FRD horizontal accel bias
     float innovationXCm, innovationYCm, innovationYawDeg; // pre-update at observation time
     uint32_t lastAcceptedRxUs, acceptedCount, epoch;       // epoch increments on reinitialization
+    uint32_t updateSeq;                                   // monotonic counter incremented on each publish
     uint32_t trackingLosses;    // catches transient losses between flight-control ticks
     navMicoVioStatus_e status;                            // non-tracking fields may retain their last value
 } navMicoVioEstimate_t;
+
+typedef struct {
+    float altCm, velCms, accelBiasCmss;
+    uint32_t pubTimeUs, lastAcceptedRxUs, epoch, stepCount;
+    bool valid;
+} navMicoVioVertical_t;
 
 bool navMicoVioHoldEnabled(void);
 bool navMicoVioTracking(uint32_t nowUs);
 void navMicoVioReset(void);
 void navMicoVioImuUnavailable(void);
-void navMicoVioImu(uint32_t nowUs, float accelNorthCmss, float accelEastCmss, float fcYawDeg);
+void navMicoVioImu(uint32_t nowUs, float accelNorthCmss, float accelEastCmss, float fcYawDeg, float accelUpCmss);
 void navMicoVioObserve(const micoVioObservation_t *observation);
 const navMicoVioEstimate_t *navMicoVioEstimate(void);
+const navMicoVioVertical_t *navMicoVioVertical(void);
+bool navMicoVioVerticalValid(uint32_t nowUs);

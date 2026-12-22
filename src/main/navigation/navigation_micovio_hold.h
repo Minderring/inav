@@ -18,11 +18,14 @@ typedef enum {
 typedef struct {
     float targetX, targetY;       // LOCAL_FRD cm
     float targetVx, targetVy;     // LOCAL_FRD cm/s
+    float targetYawDeg;           // LOCAL_FRD heading lock target [-180, 180) deg
     int16_t rollDd, pitchDd;      // automatic deci-degree demands, positive right / forward
     uint32_t locks;               // increments on acquisition and stick-release lock
     navMicoVioHoldStatus_e status;
+    bool headingLocked;
 } navMicoVioHold_t;
 
 const navMicoVioHold_t *navMicoVioHold(void);
 bool navMicoVioHoldRequested(void);
 void navMicoVioHoldStop(void);
+bool navMicoVioHeadingErrorDeg(float *errorDeg);

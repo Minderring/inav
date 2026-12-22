@@ -67,6 +67,8 @@ static int16_t altHoldThrottleRCZero = 1500;
 static pt1Filter_t altholdThrottleFilterState;
 static bool prepareForTakeoffOnReset = false;
 static sqrt_controller_t alt_hold_sqrt_controller;
+static timeUs_t surfaceTouchdownStartUs = 0;
+static bool surfaceTouchdownConfirmed = false;
 
 float getSqrtControllerVelocity(float targetAltitude, timeDelta_t deltaMicros)
 {
@@ -131,13 +133,42 @@ bool adjustMulticopterAltitudeFromRCInput(void)
         // In terrain follow mode we apply different logic for terrain control
         if (posControl.flags.estAglStatus == EST_TRUSTED && altTarget > 10) {
             // We have solid terrain sensor signal - directly map throttle to altitude
+            surfaceTouchdownStartUs = 0;
+            surfaceTouchdownConfirmed = false;
             updateClimbRateToAltitudeController(0, altTarget, ROC_TO_ALT_TARGET);
         }
         else {
-            int16_t climbRate = -50;
+            int16_t climbRate;
 
-            // Increase descent rate when throttle stick below mid from min rate of 0.5m/s up to max 2 m/s
-            if (posControl.flags.estAglStatus != EST_TRUSTED) {
+            if (posControl.flags.estAglStatus == EST_TRUSTED) {
+                const bool lowThrottle = (altTarget <= 0) || throttleStickIsLow();
+                const bool onGroundNow = lowThrottle &&
+                    posControl.actualState.agl.pos.z <= 8.0f &&
+                    fabsf(posControl.actualState.agl.vel.z) <= 6.0f;
+                if (onGroundNow) {
+                    const timeUs_t now = micros();
+                    if (surfaceTouchdownStartUs == 0) {
+                        surfaceTouchdownStartUs = now;
+                    } else if ((timeDelta_t)(now - surfaceTouchdownStartUs) >= 250000) {
+                        surfaceTouchdownConfirmed = true;
+                    }
+                } else if (altTarget > 2 && !throttleStickIsLow()) {
+                    surfaceTouchdownStartUs = 0;
+                    surfaceTouchdownConfirmed = false;
+                }
+
+                if (surfaceTouchdownConfirmed) {
+                    // Rapidly unload vel[Z] integrator to idle once skids are firmly on the ground
+                    climbRate = -80;
+                } else {
+                    // Soft touchdown descent in the bottom 10 cm landing zone (-8 to -20 cm/s)
+                    climbRate = scaleRange(constrain(altTarget, 0, 10), 0, 10, -20, -8);
+                }
+            }
+            else {
+                surfaceTouchdownStartUs = 0;
+                surfaceTouchdownConfirmed = false;
+                // Increase descent rate when throttle stick below mid from min rate of 0.5m/s up to max 2 m/s
                 const int16_t throttleIdle = getThrottleIdleValue();
                 const int16_t throttleMid = rcLookupThrottleMid();
                 climbRate = scaleRange(constrain(rcCommand[THROTTLE], throttleIdle, throttleMid), throttleIdle, throttleMid, -200, -50);
@@ -200,10 +231,14 @@ void setupMulticopterAltitudeController(void)
     if (throttleIsLow && fabsf(navGetCurrentActualPositionAndVelocity()->pos.z) <= 50.0f) {
         prepareForTakeoffOnReset = true;
     }
+    surfaceTouchdownStartUs = 0;
+    surfaceTouchdownConfirmed = false;
 }
 
 void resetMulticopterAltitudeController(void)
 {
+    surfaceTouchdownStartUs = 0;
+    surfaceTouchdownConfirmed = false;
     const navEstimatedPosVel_t *posToUse = navGetCurrentActualPositionAndVelocity();
     float nav_speed_up = 0.0f;
     float nav_speed_down = 0.0f;
@@ -722,20 +757,87 @@ static void updatePositionAccelController_MC(timeDelta_t deltaMicros, float maxA
 }
 
 #ifdef USE_MICOVIO
+#define MICOVIO_VEL_LPF_HZ              8.0f
+#define MICOVIO_LOSS_GRACE_US      500000U
+#define MICOVIO_YAW_SETTLE_US      300000U
+#define MICOVIO_YAW_SETTLE_DPS       10.0f
+
+static pt1Filter_t localVelFilter[2];
+static bool localHaveHoldState;
+static bool localHaveLastYaw;
+static float localLastYawDeg;
+static bool localYawSettling;
+static timeUs_t localYawReleaseUs;
+static timeUs_t localLossStartUs;
+static uint32_t localLockEpoch;
+static uint32_t localLastUpdateSeq;
+static timeUs_t localLastUpdateUs;
+
 const navMicoVioHold_t *navMicoVioHold(void)
 {
     return &localHold;
 }
 
+bool navMicoVioHeadingErrorDeg(float *errorDeg)
+{
+    const timeUs_t now = micros();
+    if (!localHold.headingLocked ||
+        !navMicoVioHoldRequested() ||
+        posControl.navState != NAV_STATE_POSHOLD_3D_IN_PROGRESS ||
+        !navMicoVioTracking(now)) {
+        return false;
+    }
+    float err = navMicoVioEstimate()->yawDeg - localHold.targetYawDeg;
+    while (err >= 180.0f) {
+        err -= 360.0f;
+    }
+    while (err < -180.0f) {
+        err += 360.0f;
+    }
+    *errorDeg = err;
+    return true;
+}
+
 static void clearLocalHold(navMicoVioHoldStatus_e status)
 {
-    if (localHold.status != status) {
+    const bool keepHeading = (status == NAV_MICOVIO_HOLD_ATTI) && localHold.headingLocked;
+    if (localHold.status != status || localHaveHoldState || (localHold.headingLocked && !keepHeading)) {
         resetMulticopterPositionController();
         resetMulticopterBrakingMode();
         for (unsigned axis = 0; axis < 2; axis++) {
             pt1FilterReset(&posControl.pids.vel[axis].error_filter_state, 0.0f);
+            pt1FilterReset(&localVelFilter[axis], 0.0f);
         }
-        localHold = (navMicoVioHold_t){ .status = status, .locks = localHold.locks };
+        const float prevTargetYaw = localHold.targetYawDeg;
+        localHold = (navMicoVioHold_t){
+            .targetYawDeg = keepHeading ? prevTargetYaw : 0.0f,
+            .locks = localHold.locks,
+            .status = status,
+            .headingLocked = keepHeading,
+        };
+        localHaveHoldState = false;
+        localHaveLastYaw = false;
+        if (!keepHeading) {
+            localYawSettling = false;
+        }
+    }
+}
+
+static void suspendLocalHoldForBriefLoss(timeUs_t now)
+{
+    if (localHaveHoldState) {
+        if (localHold.status != NAV_MICOVIO_HOLD_WAIT) {
+            localLossStartUs = now;
+            localHold.status = NAV_MICOVIO_HOLD_WAIT;
+            localHold.rollDd = 0;
+            localHold.pitchDd = 0;
+            localHold.headingLocked = false;
+            localYawSettling = false;
+        } else if ((uint32_t)(now - localLossStartUs) > MICOVIO_LOSS_GRACE_US) {
+            clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+        }
+    } else {
+        clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
     }
 }
 
@@ -746,18 +848,42 @@ void navMicoVioHoldStop(void)
 
 static void applyMicoVioPositionController(timeUs_t now)
 {
-    static uint32_t lockEpoch, lockLosses, lastUpdateUs;
     const navMicoVioEstimate_t *est = navMicoVioEstimate();
-    if (failsafeIsActive() || !navMicoVioTracking(now)) {
-        // No write to rcCommand: the pilot gets roll/pitch back on this control tick.
+    if (failsafeIsActive()) {
         clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
         return;
     }
-    const bool newReference = lockEpoch != est->epoch || lockLosses != est->trackingLosses;
-    lockEpoch = est->epoch;
-    lockLosses = est->trackingLosses;
-    if (newReference) {
+    if (!navMicoVioTracking(now)) {
+        // No write to rcCommand: the pilot gets roll/pitch back on this control tick.
+        // Preserve target and wind-trim I-term across brief dropouts within the same epoch.
+        suspendLocalHoldForBriefLoss(now);
+        return;
+    }
+
+    const bool newEpoch = localLockEpoch != est->epoch;
+    if (newEpoch) {
+        localLockEpoch = est->epoch;
         clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+    }
+
+    // Lock heading to VIO local yaw when yaw stick is centered, with zero-rebound release settling.
+    if (posControl.flags.isAdjustingHeading) {
+        localHold.targetYawDeg = est->yawDeg;
+        localHold.headingLocked = true;
+        localYawSettling = true;
+        localYawReleaseUs = now;
+        resetHeadingHoldTarget(DECIDEGREES_TO_DEGREES(attitude.values.yaw));
+    } else if (!localHold.headingLocked) {
+        localHold.targetYawDeg = est->yawDeg;
+        localHold.headingLocked = true;
+        localYawSettling = false;
+        resetHeadingHoldTarget(DECIDEGREES_TO_DEGREES(attitude.values.yaw));
+    } else if (localYawSettling) {
+        localHold.targetYawDeg = est->yawDeg;
+        if (fabsf(gyro.gyroADCf[FD_YAW]) <= MICOVIO_YAW_SETTLE_DPS ||
+            (uint32_t)(now - localYawReleaseUs) >= MICOVIO_YAW_SETTLE_US) {
+            localYawSettling = false;
+        }
     }
 
     const bool sticks = posControl.flags.isAdjustingPosition;
@@ -766,25 +892,82 @@ static void applyMicoVioPositionController(timeUs_t now)
         return;
     }
 
+    const bool resumedFromBriefLoss = !sticks && !newEpoch && localHaveHoldState &&
+        localHold.status == NAV_MICOVIO_HOLD_WAIT &&
+        (uint32_t)(now - localLossStartUs) <= MICOVIO_LOSS_GRACE_US;
+
+    if (resumedFromBriefLoss) {
+        localHold.status = NAV_MICOVIO_HOLD_LOCKED;
+        pt1FilterReset(&localVelFilter[X], est->vxCms);
+        pt1FilterReset(&localVelFilter[Y], est->vyCms);
+        localLastYawDeg = est->yawDeg;
+        localHaveLastYaw = true;
+        localLastUpdateUs = now;
+        localLastUpdateSeq = est->updateSeq;
+    }
+
     const bool released = !sticks && (localHold.status == NAV_MICOVIO_HOLD_ATTI || localHold.status == NAV_MICOVIO_HOLD_CRUISE);
-    const uint32_t elapsed = now - lastUpdateUs;
+    const uint32_t elapsed = now - localLastUpdateUs;
     if (localHold.status < NAV_MICOVIO_HOLD_LOCKED || released || elapsed >= MAX_POSITION_UPDATE_INTERVAL_US) {
+        const bool keepHeading = localHold.headingLocked;
+        const float savedTargetYaw = localHold.targetYawDeg;
         clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
         localHold.targetX = est->xCm;
         localHold.targetY = est->yCm;
-        if (released && !newReference) {
+        if (released && !newEpoch) {
             // Same stopping-distance setting as native multicopter stick release.
             localHold.targetX += est->vxCms * posControl.posDecelerationTime;
             localHold.targetY += est->vyCms * posControl.posDecelerationTime;
         }
+        localHold.targetYawDeg = keepHeading ? savedTargetYaw : est->yawDeg;
+        localHold.headingLocked = true;
         localHold.status = NAV_MICOVIO_HOLD_LOCKED;
         localHold.locks++;
-        lastUpdateUs = now;
-    } else if (elapsed >= 10000U) {
-        lastUpdateUs = now;
+        localHaveHoldState = true;
+        localLastYawDeg = est->yawDeg;
+        localHaveLastYaw = true;
+        pt1FilterInit(&localVelFilter[X], MICOVIO_VEL_LPF_HZ, 0.01f);
+        pt1FilterInit(&localVelFilter[Y], MICOVIO_VEL_LPF_HZ, 0.01f);
+        pt1FilterReset(&localVelFilter[X], est->vxCms);
+        pt1FilterReset(&localVelFilter[Y], est->vyCms);
+        localLastUpdateUs = now;
+        localLastUpdateSeq = est->updateSeq;
+    } else if (est->updateSeq != localLastUpdateSeq && elapsed >= 9500U) {
+        localLastUpdateUs = now;
+        localLastUpdateSeq = est->updateSeq;
+        // Rotate world-frame vel[X/Y] integrator with yaw delta so body-fixed CG/IMU trim
+        // stays aligned immediately across yaw turns instead of taking 8-10s to re-integrate.
+        if (localHaveLastYaw) {
+            float dYawDeg = est->yawDeg - localLastYawDeg;
+            while (dYawDeg >= 180.0f) {
+                dYawDeg -= 360.0f;
+            }
+            while (dYawDeg < -180.0f) {
+                dYawDeg += 360.0f;
+            }
+            if (fabsf(dYawDeg) > 0.05f && fabsf(dYawDeg) < 45.0f) {
+                const float dYawRad = DEGREES_TO_RADIANS(dYawDeg);
+                const float c = cos_approx(dYawRad);
+                const float s = sin_approx(dYawRad);
+                const float ix = posControl.pids.vel[X].integrator;
+                const float iy = posControl.pids.vel[Y].integrator;
+                posControl.pids.vel[X].integrator = c * ix - s * iy;
+                posControl.pids.vel[Y].integrator = s * ix + c * iy;
+            }
+        }
+        localLastYawDeg = est->yawDeg;
+        localHaveLastYaw = true;
+        const float dtS = US2S(elapsed);
+        const float filtVx = pt1FilterApply4(&localVelFilter[X], est->vxCms, MICOVIO_VEL_LPF_HZ, dtS);
+        const float filtVy = pt1FilterApply4(&localVelFilter[Y], est->vyCms, MICOVIO_VEL_LPF_HZ, dtS);
         const float yaw = DEGREES_TO_RADIANS(est->yawDeg);
-        const mcHorizontalFeedback_t feedback = { est->vxCms, est->vyCms, calc_length_pythagorean_2D(est->vxCms, est->vyCms),
-            cos_approx(yaw), sin_approx(yaw) };
+        const mcHorizontalFeedback_t feedback = {
+            filtVx,
+            filtVy,
+            calc_length_pythagorean_2D(filtVx, filtVy),
+            cos_approx(yaw),
+            sin_approx(yaw)
+        };
         if (sticks) {
             // CRUISE commands body-frame speed. Build the native P-controller's
             // corresponding position target in the very same local frame as feedback.
@@ -1144,7 +1327,7 @@ void applyMulticopterNavigationController(navigationFSMStateFlags_t navStateFlag
         posControl.navState == NAV_STATE_POSHOLD_3D_IN_PROGRESS;
     if (!localPosHold) {
         if (navMicoVioHoldRequested() && posControl.navState == NAV_STATE_ALTHOLD_IN_PROGRESS) {
-            clearLocalHold(NAV_MICOVIO_HOLD_WAIT);
+            suspendLocalHoldForBriefLoss(currentTimeUs);
         } else {
             navMicoVioHoldStop();
         }

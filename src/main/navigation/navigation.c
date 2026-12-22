@@ -1351,9 +1351,7 @@ static navigationFSMEvent_t navOnEnteringState_NAV_STATE_POSHOLD_3D_INITIALIZE(n
 
 #ifdef USE_MICOVIO
     if (navMicoVioHoldRequested()) {
-        // The local controller acquires its target on the first fresh estimate.
-        // Heading hold itself remains in the native AHRS frame.
-        resetPositionController();
+        // The local controller manages lock acquisition, brief-loss grace preservation, and VIO heading hold.
         setDesiredPosition(NULL, posControl.actualState.yaw, NAV_POS_UPDATE_HEADING);
         return NAV_FSM_EVENT_SUCCESS;
     }
@@ -4793,6 +4791,16 @@ int8_t navigationGetHeadingControlState(void)
 
     // For multirotors it depends on navigation system mode
     // Course hold requires Auto Control to update heading hold target whilst RC adjustment active
+#ifdef USE_MICOVIO
+    if (navMicoVioHoldRequested() &&
+        posControl.navState == NAV_STATE_POSHOLD_3D_IN_PROGRESS &&
+        navMicoVioTracking(micros())) {
+        if (posControl.flags.isAdjustingHeading) {
+            return NAV_HEADING_CONTROL_MANUAL;
+        }
+        return NAV_HEADING_CONTROL_AUTO;
+    }
+#endif
     if (navGetStateFlags(posControl.navState) & NAV_REQUIRE_MAGHOLD) {
         if (posControl.flags.isAdjustingHeading && !FLIGHT_MODE(NAV_COURSE_HOLD_MODE)) {
             return NAV_HEADING_CONTROL_MANUAL;
