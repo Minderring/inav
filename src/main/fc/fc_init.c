@@ -276,8 +276,14 @@ void init(void)
 #endif
 
 #ifdef USE_VCP
-    // Early initialize USB hardware
+    // Early initialize USB hardware (skip when booting directly into MSC mode)
+#ifdef USE_USB_MSC
+    if (!mscCheckBoot()) {
+        usbVcpInitHardware();
+    }
+#else
     usbVcpInitHardware();
+#endif
 #endif
 
     timerInit();  // timer must be initialized before any channel is allocated

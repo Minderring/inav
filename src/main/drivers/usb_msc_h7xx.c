@@ -78,11 +78,20 @@ uint8_t mscStart(void)
 {
     ledInit(false);
 
-    //Start USB
+    // If VCP already initialized USB (e.g. MSC button boot), cleanly deinit first
+    // so HAL_PCD_Init re-runs HAL_PCD_MspInit and the host sees a real bus disconnect.
+    if (USBD_Device.pData != NULL) {
+        USBD_DeInit(&USBD_Device);
+        USBD_Device.NumClasses = 0;
+    }
+
+    // Start USB
     usbGenerateDisconnectPulse();
 
     IOInit(IOGetByTag(IO_TAG(PA11)), OWNER_USB, 0, 0);
     IOInit(IOGetByTag(IO_TAG(PA12)), OWNER_USB, 0, 0);
+
+    HAL_PWREx_EnableUSBVoltageDetector();
 
     // Use MSC descriptor for standalone MSC mode (not composite)
     // This fixes Windows enumeration issue with new USB library v2.11.3
@@ -106,10 +115,14 @@ uint8_t mscStart(void)
 #endif
 
     default:
+        persistentObjectWrite(PERSISTENT_OBJECT_RESET_REASON, RESET_NONE);
         return 1;
     }
 
     USBD_Start(&USBD_Device);
+    delay(100);
+
+    persistentObjectWrite(PERSISTENT_OBJECT_RESET_REASON, RESET_NONE);
 
     // NVIC configuration for SYSTick
     NVIC_DisableIRQ(SysTick_IRQn);
