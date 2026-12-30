@@ -101,6 +101,27 @@ typedef enum {
 } navAGLEstimateQuality_e;
 
 #ifdef USE_MICOVIO
+typedef enum {
+    MICOVIO_ABS_Z_NONE = 0,
+    MICOVIO_ABS_Z_ODOM,
+    MICOVIO_ABS_Z_TOF_FALLBACK,
+} navMicoVioAbsZSource_e;
+
+typedef struct {
+    navMicoVioAbsZSource_e source;
+    float odomOffsetCm;             // ODOM-z raw -> abs world frame (abs = odomAlt - odomOffset)
+    uint32_t odomEpoch;
+    bool odomOffsetValid;
+    float tofFallbackOffsetCm;      // ToF Z-KF -> abs world frame, latched only at handover
+    uint32_t tofFallbackEpoch;
+    bool tofFallbackOffsetValid;
+    float lastPublishedAltCm;
+    bool lastPublishedValid;
+    float baroFallbackOffsetCm;     // Continuously cross-calibrated: baro.alt - absZ
+    bool baroFallbackOffsetValid;
+    bool wasArmed;
+} navMicoVioAbsZ_t;
+
 typedef struct {
     float globalOffset;             // Local height datum for the current relative-Z reference (cm).
     float previousGlobalAlt;
@@ -152,6 +173,7 @@ typedef struct {
     float                   aglVel;
 #ifdef USE_MICOVIO
     navMicoVioAglBridge_t   aglBridge;
+    navMicoVioAbsZ_t        absMicoVio;
 #endif
 
     // FLOW

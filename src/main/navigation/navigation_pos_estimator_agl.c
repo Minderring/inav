@@ -75,6 +75,7 @@ void updatePositionEstimator_SurfaceTopic(timeUs_t currentTimeUs, float newSurfa
 #ifdef USE_MICOVIO
         if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
             posEstimator.est.aglBridge.lastSampleInvalid = false;
+            navMicoVioObserveRange(newSurfaceAlt, currentTimeUs);
         }
 #endif
     }
@@ -409,7 +410,7 @@ void estimationCalculateAGL(estimationContext_t * ctx)
     DEBUG_SET(DEBUG_AGL, 3, posEstimator.est.aglVel);
 #ifdef USE_MICOVIO
     if (useMicoVio) {
-        DEBUG_SET(DEBUG_AGL, 4, posEstimator.est.aglBridge.odomZActive);
+        DEBUG_SET(DEBUG_AGL, 4, (posEstimator.est.absMicoVio.source << 4) | (posEstimator.est.aglBridge.odomZActive ? 1 : 0));
         DEBUG_SET(DEBUG_AGL, 5, lrintf(posEstimator.est.aglBridge.odomAglOffset * 10.0f));
         DEBUG_SET(DEBUG_AGL, 6, lrintf(navMicoVioVertical()->velCms * 10.0f));
         DEBUG_SET(DEBUG_AGL, 7, lrintf(posEstimator.imu.accelBias.z));

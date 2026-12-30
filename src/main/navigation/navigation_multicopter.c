@@ -53,6 +53,9 @@
 #ifdef USE_MICOVIO
 #include "navigation/navigation_micovio.h"
 #include "navigation/navigation_micovio_hold.h"
+#ifdef USE_RANGEFINDER
+#include "sensors/rangefinder.h"
+#endif
 #endif
 #include "navigation/sqrt_controller.h"
 
@@ -69,6 +72,10 @@ static bool prepareForTakeoffOnReset = false;
 static sqrt_controller_t alt_hold_sqrt_controller;
 static timeUs_t surfaceTouchdownStartUs = 0;
 static bool surfaceTouchdownConfirmed = false;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+static timeUs_t altHoldTouchdownStartUs = 0;
+static bool altHoldTouchdownConfirmed = false;
+#endif
 
 float getSqrtControllerVelocity(float targetAltitude, timeDelta_t deltaMicros)
 {
@@ -119,7 +126,20 @@ static void updateAltitudeThrottleController_MC(timeDelta_t deltaMicros)
 
     float velocity_controller = navPidApply2(&posControl.pids.vel[Z], posControl.desiredState.vel.z, navGetCurrentActualPositionAndVelocity()->vel.z, US2S(deltaMicros), thrCorrectionMin, thrCorrectionMax, 0);
 
-    int16_t rcThrottleCorrection = pt1FilterApply4(&altholdThrottleFilterState, velocity_controller, NAV_THROTTLE_CUTOFF_FREQENCY_HZ, US2S(deltaMicros));
+    const float throttleDtS = US2S(deltaMicros);
+    float throttleCutoffHz = NAV_THROTTLE_CUTOFF_FREQENCY_HZ;
+#ifdef USE_MICOVIO
+    if (!posControl.flags.isTerrainFollowEnabled && navigationGetMicoVioAbsZSource() != 0) {
+        // Match proven Betaflight MicoVIO indoor throttle LPF (6.5 Hz) to preserve phase margin.
+        throttleCutoffHz = 6.5f;
+    }
+    static float lastThrottleCutoffHz = 0.0f;
+    if (throttleCutoffHz != lastThrottleCutoffHz) {
+        pt1FilterUpdateCutoff(&altholdThrottleFilterState, throttleCutoffHz);
+        lastThrottleCutoffHz = throttleCutoffHz;
+    }
+#endif
+    int16_t rcThrottleCorrection = pt1FilterApply4(&altholdThrottleFilterState, velocity_controller, throttleCutoffHz, throttleDtS);
     rcThrottleCorrection = constrain(rcThrottleCorrection, thrCorrectionMin, thrCorrectionMax);
 
     posControl.rcAdjustment[THROTTLE] = setDesiredThrottle(currentBatteryProfile->nav.mc.hover_throttle + rcThrottleCorrection, false);
@@ -191,12 +211,53 @@ bool adjustMulticopterAltitudeFromRCInput(void)
             int16_t controlRange = -deadband;
             controlRange += rcThrottleAdjustment > 0 ? getMaxThrottle() - altHoldThrottleRCZero : altHoldThrottleRCZero - getThrottleIdleValue();
 
-            const int16_t rcClimbRate = rcThrottleAdjustment * navConfig()->mc.max_manual_climb_rate / controlRange;
+            int16_t rcClimbRate = rcThrottleAdjustment * navConfig()->mc.max_manual_climb_rate / controlRange;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+            // In regular ALTHOLD (world-frame ODOM-z), keep laser ToF AGL dedicated to soft
+            // landing cushion (<30 cm -> 25 cm/s) and fast confirmed touchdown spool-down
+            // (AGL <= 6 cm, |vZ| < 12 cm/s for 0.35 s) so landing on floors or tables stays smooth
+            // even if ODOM-z datum shifted by a few cm over obstacles.
+            if (rcClimbRate < 0 &&
+                rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO &&
+                sensors(SENSOR_RANGEFINDER)) {
+                const float aglCm = rangefinderGetLatestAltitudeFloat();
+                if (aglCm >= 0.0f && aglCm <= 6.0f &&
+                    fabsf(navGetCurrentActualPositionAndVelocity()->vel.z) < 12.0f) {
+                    const timeUs_t now = micros();
+                    if (altHoldTouchdownStartUs == 0) {
+                        altHoldTouchdownStartUs = now;
+                    } else if ((timeDelta_t)(now - altHoldTouchdownStartUs) >= 350000) {
+                        altHoldTouchdownConfirmed = true;
+                    }
+                } else if (aglCm > 8.0f) {
+                    altHoldTouchdownStartUs = 0;
+                    altHoldTouchdownConfirmed = false;
+                }
+
+                if (altHoldTouchdownConfirmed) {
+                    rcClimbRate = MIN(rcClimbRate, -80);
+                    if (posControl.pids.vel[Z].integrator > 0.0f) {
+                        posControl.pids.vel[Z].integrator = 0.0f;
+                    }
+                } else if (aglCm >= 0.0f && aglCm < 30.0f) {
+                    const float maxRate = fmaxf((float)navConfig()->mc.max_manual_climb_rate, 25.0f);
+                    const float softLimit = scaleRangef(constrainf(aglCm, 15.0f, 30.0f), 15.0f, 30.0f, 25.0f, maxRate);
+                    rcClimbRate = MAX(rcClimbRate, -(int16_t)lrintf(softLimit));
+                }
+            } else {
+                altHoldTouchdownStartUs = 0;
+                altHoldTouchdownConfirmed = false;
+            }
+#endif
             updateClimbRateToAltitudeController(rcClimbRate, 0, ROC_TO_ALT_CONSTANT);
 
             return true;
         }
         else {
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+            altHoldTouchdownStartUs = 0;
+            altHoldTouchdownConfirmed = false;
+#endif
             // Adjusting finished - reset desired position to stay exactly where pilot released the stick
             if (posControl.flags.isAdjustingAltitude) {
                 updateClimbRateToAltitudeController(0, 0, ROC_TO_ALT_CURRENT);
@@ -233,12 +294,20 @@ void setupMulticopterAltitudeController(void)
     }
     surfaceTouchdownStartUs = 0;
     surfaceTouchdownConfirmed = false;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+    altHoldTouchdownStartUs = 0;
+    altHoldTouchdownConfirmed = false;
+#endif
 }
 
 void resetMulticopterAltitudeController(void)
 {
     surfaceTouchdownStartUs = 0;
     surfaceTouchdownConfirmed = false;
+#if defined(USE_MICOVIO) && defined(USE_RANGEFINDER)
+    altHoldTouchdownStartUs = 0;
+    altHoldTouchdownConfirmed = false;
+#endif
     const navEstimatedPosVel_t *posToUse = navGetCurrentActualPositionAndVelocity();
     float nav_speed_up = 0.0f;
     float nav_speed_down = 0.0f;
@@ -247,11 +316,31 @@ void resetMulticopterAltitudeController(void)
     navPidReset(&posControl.pids.vel[Z]);
     navPidReset(&posControl.pids.surface);
 
-    posControl.rcAdjustment[THROTTLE] = currentBatteryProfile->nav.mc.hover_throttle;
+    float initThrCorr = 0.0f;
+#ifdef USE_MICOVIO
+    // Bumpless airborne ALTHOLD entry and SURFACE <-> ALTHOLD mid-air toggle: seed vel[Z]
+    // integrator and throttle LPF from actual motor throttle (previous nav output if already in
+    // altitude control, or pilot stick when entering from manual ANGLE) rather than raw stick.
+    if (!posControl.flags.isTerrainFollowEnabled && ARMING_FLAG(ARMED) && !throttleStickIsLow() &&
+        navigationGetMicoVioAbsZSource() != 0) {
+        const int16_t actualThrottle = FLIGHT_MODE(NAV_ALTHOLD_MODE)
+            ? posControl.rcAdjustment[THROTTLE]
+            : rcCommand[THROTTLE];
+        if (actualThrottle >= getThrottleIdleValue() + 50) {
+            const int16_t thrMin = getThrottleIdleValue() - currentBatteryProfile->nav.mc.hover_throttle;
+            const int16_t thrMax = getMaxThrottle() - currentBatteryProfile->nav.mc.hover_throttle;
+            initThrCorr = constrainf((float)(actualThrottle - currentBatteryProfile->nav.mc.hover_throttle),
+                                     fmaxf((float)thrMin, -150.0f), fminf((float)thrMax, 150.0f));
+            posControl.pids.vel[Z].integrator = initThrCorr;
+        }
+    }
+#endif
+
+    posControl.rcAdjustment[THROTTLE] = setDesiredThrottle(currentBatteryProfile->nav.mc.hover_throttle + lrintf(initThrCorr), false);
 
     posControl.desiredState.vel.z = posToUse->vel.z;   // Gradually transition from current climb
 
-    pt1FilterReset(&altholdThrottleFilterState, 0.0f);
+    pt1FilterReset(&altholdThrottleFilterState, initThrCorr);
     pt1FilterReset(&posControl.pids.vel[Z].error_filter_state, 0.0f);
     pt1FilterReset(&posControl.pids.vel[Z].dterm_filter_state, 0.0f);
 

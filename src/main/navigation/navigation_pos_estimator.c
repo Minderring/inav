@@ -568,6 +568,119 @@ static void estimationPredict(estimationContext_t * ctx)
     }
 }
 
+#ifdef USE_MICOVIO
+static bool micoVioAbsZAllowed(void)
+{
+    const uint8_t defaultAltitudeSource = positionEstimationConfig()->default_alt_sensor;
+    return defaultAltitudeSource != ALTITUDE_SOURCE_BARO_ONLY &&
+           defaultAltitudeSource != ALTITUDE_SOURCE_GPS_ONLY;
+}
+
+// Drive INAV's world-frame abs Z channel (used by regular NAV ALTHOLD / NAV POSHOLD when
+// SURFACE is OFF) with MicoVIO ODOM-z as primary and handover-anchored laser ToF Z-KF as
+// hot-standby fallback, while keeping Baro cross-calibrated in the background for bump-free
+// emergency fallback. SURFACE mode continues to use posEstimator.est.agl (ToF terrain follow).
+static bool estimationUpdateMicoVioAbsZ(timeUs_t currentTimeUs, estimationContext_t *ctx)
+{
+    navMicoVioAbsZ_t *absZ = &posEstimator.est.absMicoVio;
+    const navMicoVioAbsZSource_e prevSource = absZ->source;
+
+    if (!absZ->wasArmed && ARMING_FLAG(ARMED) && !STATE(IN_FLIGHT_EMERG_REARM)) {
+        // Fresh takeoff: zero the world-frame altitude origin cleanly at arming.
+        absZ->odomOffsetValid = false;
+        absZ->tofFallbackOffsetValid = false;
+        absZ->lastPublishedValid = false;
+        absZ->lastPublishedAltCm = 0.0f;
+        absZ->baroFallbackOffsetValid = false;
+    }
+    absZ->wasArmed = ARMING_FLAG(ARMED);
+
+    if (!micoVioAbsZAllowed()) {
+        absZ->source = MICOVIO_ABS_Z_NONE;
+        return false;
+    }
+
+    const bool odomValid = navMicoVioVerticalValid(currentTimeUs);
+    const bool tofValid = (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO)
+        && navMicoVioRangeValid(currentTimeUs);
+
+    if (odomValid) {
+        // Priority 1: world-frame ODOM-z delayed 3-state Z-KF (immune to obstacle steps).
+        const navMicoVioVertical_t *mvOdom = navMicoVioVertical();
+        const float dtExt = constrainf((float)(int32_t)(currentTimeUs - mvOdom->pubTimeUs) * 1e-6f, 0.0f, 0.03f);
+        const float rawAltCm = mvOdom->altCm + mvOdom->velCms * dtExt;
+        const bool needAnchor = !absZ->odomOffsetValid
+            || absZ->odomEpoch != mvOdom->epoch
+            || (prevSource != MICOVIO_ABS_Z_ODOM && absZ->lastPublishedValid);
+        if (needAnchor) {
+            const float anchorZCm = absZ->lastPublishedValid ? absZ->lastPublishedAltCm : 0.0f;
+            absZ->odomOffsetCm = rawAltCm - anchorZCm;
+            absZ->odomEpoch = mvOdom->epoch;
+            absZ->odomOffsetValid = true;
+        }
+        posEstimator.est.pos.z = rawAltCm - absZ->odomOffsetCm;
+        posEstimator.est.vel.z = mvOdom->velCms;
+        ctx->newEPV = 10.0f;
+        absZ->source = MICOVIO_ABS_Z_ODOM;
+        absZ->tofFallbackOffsetValid = false;
+    } else if (tofValid) {
+        // Priority 2: laser ToF delayed 3-state Z-KF hot-standby fallback on VIO loss.
+        // Anchor datum strictly at handover so losing VIO over an obstacle causes zero step.
+        const navMicoVioVertical_t *mvTof = navMicoVioRange();
+        const float dtExt = constrainf((float)(int32_t)(currentTimeUs - mvTof->pubTimeUs) * 1e-6f, 0.0f, 0.03f);
+        const float rawAltCm = mvTof->altCm + mvTof->velCms * dtExt;
+        if (!absZ->tofFallbackOffsetValid
+            || absZ->tofFallbackEpoch != mvTof->epoch
+            || prevSource != MICOVIO_ABS_Z_TOF_FALLBACK) {
+            const float anchorZCm = absZ->lastPublishedValid ? absZ->lastPublishedAltCm : 0.0f;
+            absZ->tofFallbackOffsetCm = rawAltCm - anchorZCm;
+            absZ->tofFallbackEpoch = mvTof->epoch;
+            absZ->tofFallbackOffsetValid = true;
+        }
+        posEstimator.est.pos.z = rawAltCm - absZ->tofFallbackOffsetCm;
+        posEstimator.est.vel.z = mvTof->velCms;
+        ctx->newEPV = 20.0f;
+        absZ->source = MICOVIO_ABS_Z_TOF_FALLBACK;
+    } else {
+        // Priority 3: seamless handover to Baro if both ODOM-z and ToF are unavailable.
+        absZ->source = MICOVIO_ABS_Z_NONE;
+        if (prevSource != MICOVIO_ABS_Z_NONE && absZ->baroFallbackOffsetValid) {
+            initialBaroAltitudeOffset += absZ->baroFallbackOffsetCm;
+            posEstimator.baro.alt -= absZ->baroFallbackOffsetCm;
+            pt1FilterReset(&posEstimator.baro.avgFilter, posEstimator.est.pos.z);
+            absZ->baroFallbackOffsetCm = 0.0f;
+        }
+        return false;
+    }
+
+    absZ->lastPublishedAltCm = posEstimator.est.pos.z;
+    absZ->lastPublishedValid = true;
+
+    // Cross-calibrate indoor baro offset against anchored MicoVIO abs Z without fusing baro.
+    if (ctx->newFlags & EST_BARO_VALID) {
+        const float idealOffset = posEstimator.baro.alt - posEstimator.est.pos.z;
+        if (!absZ->baroFallbackOffsetValid || !ARMING_FLAG(ARMED)) {
+            absZ->baroFallbackOffsetCm = idealOffset;
+            absZ->baroFallbackOffsetValid = true;
+        } else {
+            const float alpha = constrainf(ctx->dt / (2.0f + ctx->dt), 0.0f, 1.0f);
+            absZ->baroFallbackOffsetCm += alpha * (idealOffset - absZ->baroFallbackOffsetCm);
+        }
+        posEstimator.baro.updateDt = 0.0f;
+    }
+
+    DEBUG_SET(DEBUG_ALTITUDE, 0, posEstimator.est.pos.z);       // Position estimate (ODOM-z / ToF fallback)
+    DEBUG_SET(DEBUG_ALTITUDE, 1, posEstimator.est.vel.z);       // Vertical speed estimate
+    DEBUG_SET(DEBUG_ALTITUDE, 2, posEstimator.baro.alt);        // Baro altitude (background)
+    DEBUG_SET(DEBUG_ALTITUDE, 3, posEstimator.imu.accelNEU.z);  // Vertical acceleration on earth frame
+    DEBUG_SET(DEBUG_ALTITUDE, 4, posEstimator.gps.pos.z);       // GPS altitude
+    DEBUG_SET(DEBUG_ALTITUDE, 5, posEstimator.gps.vel.z);       // GPS vertical speed
+    DEBUG_SET(DEBUG_ALTITUDE, 6, accGetVibrationLevel());       // Vibration level
+    DEBUG_SET(DEBUG_ALTITUDE, 7, accGetClipCount());            // Clip count
+    return true;
+}
+#endif
+
 static bool estimationCalculateCorrection_Z(estimationContext_t * ctx)
 {
     DEBUG_SET(DEBUG_ALTITUDE, 0, posEstimator.est.pos.z);       // Position estimate
@@ -802,7 +915,15 @@ static void updateEstimatedTopic(timeUs_t currentTimeUs)
     estimationPredict(&ctx);
 
     /* Correction stage: Z */
+#ifdef USE_MICOVIO
+    const bool micoVioAbsZActive = estimationUpdateMicoVioAbsZ(currentTimeUs, &ctx);
+    const bool estZCorrectOk = micoVioAbsZActive || estimationCalculateCorrection_Z(&ctx);
+    if (micoVioAbsZActive) {
+        lastZSensorUpdateMs = US2MS(currentTimeUs);
+    }
+#else
     const bool estZCorrectOk = estimationCalculateCorrection_Z(&ctx);
+#endif
 
     /* Correction stage: XY: GPS, FLOW */
     // FIXME: Handle transition from FLOW to GPS and back - seamlessly fly indoor/outdoor
@@ -874,6 +995,12 @@ static void updateEstimatedTopic(timeUs_t currentTimeUs)
     /* Update uncertainty */
     posEstimator.est.eph = constrainf(ctx.newEPH, 0.0f, 2.0f * max_eph_epv);
     posEstimator.est.epv = constrainf(ctx.newEPV, 0.0f, 2.0f * max_eph_epv);
+#ifdef USE_MICOVIO
+    if (!micoVioAbsZActive && posEstimator.est.epv < max_eph_epv) {
+        posEstimator.est.absMicoVio.lastPublishedAltCm = posEstimator.est.pos.z;
+        posEstimator.est.absMicoVio.lastPublishedValid = true;
+    }
+#endif
 
     // Keep flags for further usage
     posEstimator.flags = ctx.newFlags;
@@ -912,16 +1039,33 @@ static void publishEstimatedTopic(timeUs_t currentTimeUs)
         /* Publish altitude update and set altitude validity */
         if (posEstimator.est.epv < positionEstimationConfig()->max_eph_epv) {
             static pt1Filter_t estVelFilterState_Z;
-            float filteredVelZ = pt1FilterApply4(&estVelFilterState_Z, posEstimator.est.vel.z, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            float filteredVelZ;
+#ifdef USE_MICOVIO
+            if (posEstimator.est.absMicoVio.source != MICOVIO_ABS_Z_NONE) {
+                // MicoVIO 3-state delayed Z-KF velocity is already IMU-smoothed and navPidApply2
+                // applies 5 Hz error/D-term LPF; bypass the 3 Hz baro PT1 to avoid ~60 ms lag.
+                filteredVelZ = posEstimator.est.vel.z;
+                pt1FilterReset(&estVelFilterState_Z, filteredVelZ);
+            } else {
+                filteredVelZ = pt1FilterApply4(&estVelFilterState_Z, posEstimator.est.vel.z, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+            }
+#else
+            filteredVelZ = pt1FilterApply4(&estVelFilterState_Z, posEstimator.est.vel.z, INAV_EST_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
+#endif
 
             const float gpsCfEstimatedAltitudeError = STATE(GPS_FIX) ? posEstimator.gps.pos.z - posEstimator.est.pos.z : 0;
             navigationEstimateStatus_e aglStatus = (posEstimator.est.aglQual == SURFACE_QUAL_LOW) ? EST_USABLE : EST_TRUSTED;
             float aglVelPublished = posEstimator.est.aglVel;
 #ifdef USE_MICOVIO
             if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
+                static float lastAglVelCutoffHz = 0.0f;
                 const float aglVelCutoffHz = posEstimator.est.aglBridge.odomZActive
                     ? INAV_MICOVIO_AGL_VEL_ODOM_F_CUT_HZ
                     : INAV_MICOVIO_AGL_VEL_F_CUT_HZ;
+                if (aglVelCutoffHz != lastAglVelCutoffHz) {
+                    pt1FilterUpdateCutoff(&posEstimator.est.aglBridge.aglVelFilter, aglVelCutoffHz);
+                    lastAglVelCutoffHz = aglVelCutoffHz;
+                }
                 aglVelPublished = pt1FilterApply4(&posEstimator.est.aglBridge.aglVelFilter, posEstimator.est.aglVel, aglVelCutoffHz, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
             }
 #endif
@@ -975,7 +1119,13 @@ void navigationGetAglEstimate(navAglEstimate_t *estimate)
 
 bool navigationIsMicoVioOdomZActive(void)
 {
-    return posEstimator.est.aglBridge.odomZActive;
+    return posEstimator.est.aglBridge.odomZActive ||
+           posEstimator.est.absMicoVio.source == MICOVIO_ABS_Z_ODOM;
+}
+
+uint8_t navigationGetMicoVioAbsZSource(void)
+{
+    return (uint8_t)posEstimator.est.absMicoVio.source;
 }
 #endif
 
@@ -1001,6 +1151,7 @@ void initializePositionEstimator(void)
     posEstimator.est.aglVel = 0;
 #ifdef USE_MICOVIO
     posEstimator.est.aglBridge = (navMicoVioAglBridge_t){0};
+    posEstimator.est.absMicoVio = (navMicoVioAbsZ_t){0};
     pt1FilterInit(&posEstimator.est.aglBridge.aglVelFilter, INAV_MICOVIO_AGL_VEL_F_CUT_HZ, HZ2S(INAV_POSITION_PUBLISH_RATE_HZ));
     if (rangefinderConfig()->rangefinder_hardware == RANGEFINDER_MICOVIO) {
         posEstimator.est.aglQual = SURFACE_QUAL_LOW;

@@ -828,6 +828,7 @@ typedef struct {
 
 void navigationGetAglEstimate(navAglEstimate_t *estimate);
 bool navigationIsMicoVioOdomZActive(void);
+uint8_t navigationGetMicoVioAbsZSource(void);
 #endif
 
 void checkManualEmergencyLandingControl(bool forcedActivation);

@@ -3542,6 +3542,14 @@ static void cliMicoVio(char *cmdline)
             (int)rangefinderGetLatestAltitude(), (int)lrintf(agl.altitude), (int)lrintf(agl.velocity),
             (unsigned)agl.quality, (int)lrintf(agl.surfaceReliability * 1000.0f));
     }
+    const uint8_t absZSrc = navigationGetMicoVioAbsZSource();
+    const char *absZName = (absZSrc == 1) ? "ODOM" : ((absZSrc == 2) ? "TOF" : "BARO");
+    const navMicoVioVertical_t *vz = navMicoVioVertical();
+    const navMicoVioVertical_t *rz = navMicoVioRange();
+    cliPrintLinef("abs_z: src=%s est_cm=%d est_vz=%d | odom_ok=%d z_cm=%d vz=%d | tof_ok=%d z_cm=%d vz=%d",
+        absZName, (int)lrintf(posControl.actualState.abs.pos.z), (int)lrintf(posControl.actualState.abs.vel.z),
+        navMicoVioVerticalValid(now) ? 1 : 0, (int)lrintf(vz->altCm), (int)lrintf(vz->velCms),
+        navMicoVioRangeValid(now) ? 1 : 0, (int)lrintf(rz->altCm), (int)lrintf(rz->velCms));
     const navMicoVioEstimate_t *local = navMicoVioEstimate();
     cliPrintLinef("local_status=%u epoch=%u accepted=%u x_cm=%d y_cm=%d vx_cms=%d vy_cms=%d yaw_dd=%d",
         (unsigned)local->status, (unsigned)local->epoch, (unsigned)local->acceptedCount,

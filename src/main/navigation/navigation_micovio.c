@@ -34,24 +34,43 @@
 #define YAW_ALIGNMENT_TAU_S        0.25f
 #define DEG_TO_RAD_F               0.017453292519943295f
 
-// Z-KF 仅用于 ToF 丢失桥接，R=9/Sa=50 抑制 ODOM-z 1-5 Hz 纹波
+// World-frame ODOMETRY (-z) 3-state [z, vz, bz] delayed Z-KF (primary indoor abs Z).
+// Measured MicoVIO ODOMETRY(-z) lags FC boxcar IMU (~20 ms with 15 Hz BIQUAD acc_lpf_hz)
+// by ~85-110 ms (100 ms nominal); soft observer poles (R=16, Sa=18, Sb=0.6) keep ~37 deg
+// closed-loop phase margin while exploiting sub-mm ODOM-z smoothness.
 #ifndef Z_OBSERVATION_DELAY_US
-#define Z_OBSERVATION_DELAY_US  40000U  // measured ~40 ms ODOMETRY(-z) lag relative to FC IMU
+#define Z_OBSERVATION_DELAY_US  100000U // 100 ms ODOMETRY(-z) lag relative to FC IMU history
 #endif
 #ifndef Z_POS_VARIANCE_CM2
-#define Z_POS_VARIANCE_CM2        9.0f  // bridge-only vertical variance (3 cm)^2 to reject 1-5 Hz ODOM-z ripple
+#define Z_POS_VARIANCE_CM2       16.0f  // (4 cm)^2 nominal vertical variance
 #endif
+#define Z_POS_VARIANCE_MAX_CM2  256.0f  // (16 cm)^2 degraded texture cap
 #ifndef Z_ACCEL_NOISE_PSD
-#define Z_ACCEL_NOISE_PSD        50.0f  // bridge-only vertical accel PSD (cm^2/s^3)
+#define Z_ACCEL_NOISE_PSD        18.0f  // cm^2/s^3
 #endif
 #ifndef Z_BIAS_RW_PSD
-#define Z_BIAS_RW_PSD             4.0f  // continuous vertical bias random-walk PSD (cm^2/s^5)
+#define Z_BIAS_RW_PSD             0.6f  // cm^2/s^5
 #endif
 #define Z_BIAS_LIMIT_CMSS       150.0f  // +/- 150 cm/s^2 vertical accel bias clamp
 #define Z_INIT_VEL_VAR          400.0f  // (20 cm/s)^2
 #define Z_INIT_BIAS_VAR         400.0f  // (20 cm/s^2)^2
-#define Z_STEP_JUMP_CM            2.0f  // absorb 2..15 cm VIO Z step into frame offset
-#define Z_RESET_JUMP_CM          15.0f  // reset Z-KF on >15 cm relocalization jump
+#define Z_STEP_JUMP_CM            8.0f  // single-frame raw ODOM-z discontinuity threshold (cm)
+#define Z_STEP_JUMP_RATE_CMS    300.0f  // gate relaxation for packet gaps > 20 ms
+#define Z_RESET_JUMP_CM          30.0f  // reset Z-KF on >30 cm raw relocalization jump
+#define Z_MAX_INNOVATION_CM     100.0f  // reset Z-KF if state diverges >100 cm from ODOM-z
+
+// Independent 3-state [z, vz, bz] delayed Z-KF for tilt-compensated laser ToF (hot-standby
+// fallback for abs Z on VIO loss).
+#define TOF_Z_OBSERVATION_DELAY_US 50000U  // 50 ms laser ToF lag compensated via IMU history
+#define TOF_Z_TIMEOUT_US          100000U  // 100 ms freshness window
+#define TOF_Z_POS_VARIANCE_CM2      25.0f  // cm^2: rejects 1 cm laser quantization & flicker
+#define TOF_Z_ACCEL_NOISE_PSD       18.0f  // cm^2/s^3
+#define TOF_Z_BIAS_RW_PSD            0.6f  // cm^2/s^5
+#define TOF_Z_BIAS_LIMIT_CMSS      150.0f  // cm/s^2
+#define TOF_Z_INIT_VEL_VAR         400.0f  // (20 cm/s)^2
+#define TOF_Z_INIT_BIAS_VAR        400.0f  // (20 cm/s^2)^2
+#define TOF_Z_STEP_GATE_CM          50.0f  // physical step rejection threshold
+#define TOF_Z_STEP_MAX_REJECTS      10U    // re-anchor position-only after sustained step
 
 typedef struct {
     uint32_t time;
@@ -91,7 +110,15 @@ static covariance_t zCov;
 static uint32_t zFusedTime, zLastAcceptedRx;
 static bool zInitialized;
 static float zFrameOffset;
+static float zLastRawAltCm;
 static navMicoVioVertical_t vertical;
+
+static verticalMotion_t tofPost;
+static covariance_t tofCov;
+static uint32_t tofFusedTime, tofLastAcceptedRx;
+static bool tofInitialized;
+static uint8_t tofStepRejects;
+static navMicoVioVertical_t tofVertical;
 
 static int32_t elapsed(uint32_t a, uint32_t b)
 {
@@ -119,7 +146,15 @@ static void zReset(void)
 {
     zInitialized = false;
     zFrameOffset = 0.0f;
+    zLastRawAltCm = 0.0f;
     vertical.valid = false;
+}
+
+static void tofReset(void)
+{
+    tofInitialized = false;
+    tofStepRejects = 0;
+    tofVertical.valid = false;
 }
 
 void navMicoVioReset(void)
@@ -135,8 +170,10 @@ void navMicoVioReset(void)
     haveRestartCandidate = false;
     estimate = (navMicoVioEstimate_t){0};
     vertical = (navMicoVioVertical_t){0};
+    tofVertical = (navMicoVioVertical_t){0};
     invalidate(NAV_MICOVIO_WAIT);
     zReset();
+    tofReset();
 }
 
 void navMicoVioImuUnavailable(void)
@@ -148,6 +185,7 @@ void navMicoVioImuUnavailable(void)
     accSampleCount = 0;
     invalidate(NAV_MICOVIO_IMU_GAP);
     zReset();
+    tofReset();
 }
 
 // Get the bracketing history interval. The last sample can itself be an
@@ -219,7 +257,8 @@ static bool predictTo(motion_t *s, covariance_t *p, uint32_t from, uint32_t to)
     return true;
 }
 
-static bool predictZTo(verticalMotion_t *s, covariance_t *p, uint32_t from, uint32_t to)
+static bool predictZToWithNoise(verticalMotion_t *s, covariance_t *p, uint32_t from, uint32_t to,
+                                float accelNoisePsd, float biasRwPsd)
 {
     unsigned i;
     if (!historyIndex(from, &i) || elapsed(to, from) < 0 || elapsed(to, history[latest].time) > 0) return false;
@@ -241,16 +280,120 @@ static bool predictZTo(verticalMotion_t *s, covariance_t *p, uint32_t from, uint
             const float a02 = p->pb + dt * p->vb + hdt2 * p->bb;
             const float a11 = p->vv + dt * p->vb;
             const float a12 = p->vb + dt * p->bb;
-            p->pp = a00 + dt * a01 + hdt2 * a02 + Z_ACCEL_NOISE_PSD * (dt2 * dt * (1.0f / 3.0f));
-            p->pv = a01 + dt * a02 + Z_ACCEL_NOISE_PSD * hdt2;
+            p->pp = a00 + dt * a01 + hdt2 * a02 + accelNoisePsd * (dt2 * dt * (1.0f / 3.0f));
+            p->pv = a01 + dt * a02 + accelNoisePsd * hdt2;
             p->pb = a02;
-            p->vv = a11 + dt * a12 + Z_ACCEL_NOISE_PSD * dt;
-            p->vb = a12 + Z_BIAS_RW_PSD * hdt2;
-            p->bb = p->bb + Z_BIAS_RW_PSD * dt;
+            p->vv = a11 + dt * a12 + accelNoisePsd * dt;
+            p->vb = a12 + biasRwPsd * hdt2;
+            p->bb = p->bb + biasRwPsd * dt;
         }
         from = end;
     }
     return true;
+}
+
+static bool predictZTo(verticalMotion_t *s, covariance_t *p, uint32_t from, uint32_t to)
+{
+    return predictZToWithNoise(s, p, from, to, Z_ACCEL_NOISE_PSD, Z_BIAS_RW_PSD);
+}
+
+static void publishRange(void)
+{
+    if (!tofInitialized) return;
+    verticalMotion_t cur = tofPost;
+    if (!predictZToWithNoise(&cur, NULL, tofFusedTime, history[latest].time,
+                             TOF_Z_ACCEL_NOISE_PSD, TOF_Z_BIAS_RW_PSD)) {
+        tofReset();
+        return;
+    }
+    if (!isfinite(cur.z) || !isfinite(cur.v)) {
+        tofReset();
+        return;
+    }
+    tofVertical.altCm = cur.z;
+    tofVertical.velCms = cur.v;
+    tofVertical.accelBiasCmss = tofPost.b;
+    tofVertical.pubTimeUs = history[latest].time;
+    tofVertical.lastAcceptedRxUs = tofLastAcceptedRx;
+    tofVertical.valid = true;
+}
+
+void navMicoVioObserveRange(float aglCm, uint32_t rxTimeUs)
+{
+    if (!isfinite(aglCm) || aglCm < 0.0f || aglCm > 1500.0f || !sampleCount) {
+        return;
+    }
+    const uint32_t observed = rxTimeUs - TOF_Z_OBSERVATION_DELAY_US;
+    unsigned i;
+    if (!historyIndex(observed, &i)) {
+        return;
+    }
+    if (tofInitialized && elapsed(rxTimeUs, tofLastAcceptedRx) > (int32_t)OBSERVATION_TIMEOUT_US) {
+        tofReset();
+    }
+    if (tofInitialized && elapsed(observed, tofFusedTime) <= 0) {
+        return;
+    }
+
+    const float obsVar = TOF_Z_POS_VARIANCE_CM2;
+    if (!tofInitialized) {
+        tofPost = (verticalMotion_t){aglCm, 0.0f, 0.0f};
+        tofCov = (covariance_t){obsVar, 0.0f, 0.0f, TOF_Z_INIT_VEL_VAR, 0.0f, TOF_Z_INIT_BIAS_VAR};
+        tofStepRejects = 0;
+        tofVertical.epoch++;
+        tofInitialized = true;
+    } else {
+        verticalMotion_t s = tofPost;
+        covariance_t p = tofCov;
+        if (!predictZToWithNoise(&s, &p, tofFusedTime, observed,
+                                 TOF_Z_ACCEL_NOISE_PSD, TOF_Z_BIAS_RW_PSD)) {
+            tofReset();
+            return;
+        }
+        const float d = aglCm - s.z;
+        if (fabsf(d) > TOF_Z_STEP_GATE_CM) {
+            if (++tofStepRejects < TOF_Z_STEP_MAX_REJECTS) {
+                return;
+            }
+            // Sustained step (e.g. flying over a table): re-anchor position without velocity spike.
+            tofStepRejects = 0;
+            s.z = aglCm;
+            tofCov = p;
+            tofPost = s;
+            tofVertical.stepCount++;
+        } else {
+            tofStepRejects = 0;
+            const float invS = 1.0f / (p.pp + obsVar);
+            const float kp = p.pp * invS;
+            const float kv = p.pv * invS;
+            const float kb = p.pb * invS;
+            s.z += kp * d;
+            s.v += kv * d;
+            s.b = fmaxf(-TOF_Z_BIAS_LIMIT_CMSS, fminf(TOF_Z_BIAS_LIMIT_CMSS, s.b + kb * d));
+            tofCov = (covariance_t){
+                kp * obsVar,
+                kv * obsVar,
+                kb * obsVar,
+                fmaxf(0.0f, p.vv - kv * p.pv),
+                p.vb - kv * p.pb,
+                fmaxf(0.0f, p.bb - kb * p.pb),
+            };
+            tofPost = s;
+        }
+    }
+    tofFusedTime = observed;
+    tofLastAcceptedRx = rxTimeUs;
+    publishRange();
+}
+
+static float verticalObservationVarianceCm2(const micoVioObservation_t *o)
+{
+    float scale = 1.0f;
+    if (o->quality > 0 && o->quality < QUALITY_DEGRADED_THRESH) {
+        const float qRatio = (float)QUALITY_DEGRADED_THRESH / (float)o->quality;
+        scale = qRatio * qRatio;
+    }
+    return fmaxf(Z_POS_VARIANCE_CM2, fminf(Z_POS_VARIANCE_MAX_CM2, Z_POS_VARIANCE_CM2 * scale));
 }
 
 static void publishVertical(void)
@@ -258,6 +401,10 @@ static void publishVertical(void)
     if (!zInitialized) return;
     verticalMotion_t cur = zPost;
     if (!predictZTo(&cur, NULL, zFusedTime, history[latest].time)) {
+        zReset();
+        return;
+    }
+    if (!isfinite(cur.z) || !isfinite(cur.v)) {
         zReset();
         return;
     }
@@ -283,10 +430,16 @@ static void observeVertical(const micoVioObservation_t *o, uint32_t rx)
     if (zInitialized && elapsed(rx, zLastAcceptedRx) > (int32_t)OBSERVATION_TIMEOUT_US) {
         zReset();
     }
+    if (zInitialized && elapsed(observed, zFusedTime) <= 0) {
+        return;
+    }
+
+    const float obsVar = verticalObservationVarianceCm2(o);
     if (!zInitialized) {
         zPost = (verticalMotion_t){o->altitudeCm, 0.0f, 0.0f};
-        zCov = (covariance_t){Z_POS_VARIANCE_CM2, 0.0f, 0.0f, Z_INIT_VEL_VAR, 0.0f, Z_INIT_BIAS_VAR};
+        zCov = (covariance_t){obsVar, 0.0f, 0.0f, Z_INIT_VEL_VAR, 0.0f, Z_INIT_BIAS_VAR};
         zFrameOffset = 0.0f;
+        zLastRawAltCm = o->altitudeCm;
         vertical.epoch++;
         zInitialized = true;
     } else {
@@ -296,17 +449,29 @@ static void observeVertical(const micoVioObservation_t *o, uint32_t rx)
             zReset();
             return;
         }
-        const float d = (o->altitudeCm - zFrameOffset) - s.z;
-        if (fabsf(d) > Z_RESET_JUMP_CM) {
+        // Detect non-kinematic VIO map snaps strictly on raw inter-frame discontinuities
+        // (not KF innovation) so velocity/bias observability is never lost on fast stops.
+        const float dtS = (observed - zFusedTime) * 1e-6f;
+        const float rawDeltaCm = o->altitudeCm - zLastRawAltCm;
+        const float gapSlackCm = Z_STEP_JUMP_RATE_CMS * fmaxf(0.0f, dtS - 0.02f);
+        zLastRawAltCm = o->altitudeCm;
+
+        if (fabsf(rawDeltaCm) > Z_RESET_JUMP_CM + gapSlackCm) {
             zReset();
             return;
-        } else if (fabsf(d) > Z_STEP_JUMP_CM) {
-            zFrameOffset += d;
+        }
+        if (fabsf(rawDeltaCm) > Z_STEP_JUMP_CM + gapSlackCm) {
+            zFrameOffset += rawDeltaCm;
             zCov = p;
             zPost = s;
             vertical.stepCount++;
         } else {
-            const float invS = 1.0f / (p.pp + Z_POS_VARIANCE_CM2);
+            const float d = (o->altitudeCm - zFrameOffset) - s.z;
+            if (fabsf(d) > Z_MAX_INNOVATION_CM) {
+                zReset();
+                return;
+            }
+            const float invS = 1.0f / (p.pp + obsVar);
             const float kp = p.pp * invS;
             const float kv = p.pv * invS;
             const float kb = p.pb * invS;
@@ -314,9 +479,9 @@ static void observeVertical(const micoVioObservation_t *o, uint32_t rx)
             s.v += kv * d;
             s.b = fmaxf(-Z_BIAS_LIMIT_CMSS, fminf(Z_BIAS_LIMIT_CMSS, s.b + kb * d));
             zCov = (covariance_t){
-                kp * Z_POS_VARIANCE_CM2,
-                kv * Z_POS_VARIANCE_CM2,
-                kb * Z_POS_VARIANCE_CM2,
+                kp * obsVar,
+                kv * obsVar,
+                kb * obsVar,
                 fmaxf(0.0f, p.vv - kv * p.pv),
                 p.vb - kv * p.pb,
                 fmaxf(0.0f, p.bb - kb * p.pb),
@@ -419,6 +584,10 @@ void navMicoVioImu(uint32_t nowUs, float accelNorthCmss, float accelEastCmss, fl
     if (zInitialized) {
         if (elapsed(nowUs, zLastAcceptedRx) > (int32_t)OBSERVATION_TIMEOUT_US) zReset();
         else publishVertical();
+    }
+    if (tofInitialized) {
+        if (elapsed(nowUs, tofLastAcceptedRx) > (int32_t)OBSERVATION_TIMEOUT_US) tofReset();
+        else publishRange();
     }
 }
 
@@ -574,5 +743,15 @@ const navMicoVioVertical_t *navMicoVioVertical(void)
 bool navMicoVioVerticalValid(uint32_t nowUs)
 {
     return vertical.valid && (uint32_t)(nowUs - vertical.lastAcceptedRxUs) <= OBSERVATION_TIMEOUT_US;
+}
+
+const navMicoVioVertical_t *navMicoVioRange(void)
+{
+    return &tofVertical;
+}
+
+bool navMicoVioRangeValid(uint32_t nowUs)
+{
+    return tofVertical.valid && (uint32_t)(nowUs - tofVertical.lastAcceptedRxUs) <= TOF_Z_TIMEOUT_US;
 }
 #endif
